@@ -8,6 +8,7 @@ var http = require('http');
 var accesslog = require('accesslog');
 var _ = require('underscore');
 var expressCompat = require('./expressCompat');
+const { redactMessage, redactUrlMiddleware } = require('./redactUrl');
 var expressShutdown = require('./expressShutdown');
 
 
@@ -145,6 +146,9 @@ var mainFunction = function(err, firstTimeLoad, partOfCluster) {
 
                     // Register compat middleware first (polyfills req.path, res.contentType, res.send)
                     app.use(expressCompat.compatMiddleware);
+                    // Before the parameter filter and the access log (both print req.url): redact an
+                    // entraIdToken in the URL. req.query keeps it, so /activate still rejects the request.
+                    app.use(redactUrlMiddleware);
 
                     // Create HTTP(S) server
                     var httpServer;
@@ -218,13 +222,15 @@ var mainFunction = function(err, firstTimeLoad, partOfCluster) {
 
             var permittedMode = Common.parametersMapPermittedMode ? Common.parametersMapPermittedMode : false;
 
+            // the filter logs "url " + req.url: never let an entraIdToken reach the log
+            const loge = msg => logger.error(redactMessage(msg));
             urlFilterOpts = {
-                loge: logger.error,
+                loge: loge,
                 mode: filterModule.mode.URL,
                 permittedMode: permittedMode
             };
             bodyFilterOpts = {
-                loge: logger.error,
+                loge: loge,
                 mode: filterModule.mode.BODY,
                 permittedMode: permittedMode
             };
