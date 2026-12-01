@@ -143,6 +143,8 @@ function initSequelize(dbname, user, password, host, port, options, callback,upg
         exchange_domain: Sequelize.STRING,
         docker_image: Sequelize.STRING,
         recording: Sequelize.INTEGER,
+        entra_oid: Sequelize.STRING(64),
+        entra_tid: Sequelize.STRING(64),
     }, {
         timestamps: false
     });
@@ -673,6 +675,30 @@ function initSequelize(dbname, user, password, host, port, options, callback,upg
         username : Sequelize.STRING,
         adminemail : Sequelize.STRING,
         orgunits : Sequelize.STRING
+    }, {
+        timestamps: false
+    });
+
+    // define Entra ID (Microsoft) directory sync config Object
+    db.EntraConfig = sequelize.define('entra_configs', {
+        maindomain : {
+            type : Sequelize.STRING,
+            primaryKey : true
+        },
+        tenantid : Sequelize.STRING,
+        clientid : Sequelize.STRING,
+        clientsecret : Sequelize.TEXT,
+        selectedgroups : Sequelize.TEXT,
+        alloweddomains : Sequelize.TEXT,
+        deltasync : Sequelize.INTEGER,
+        nestedgroups : Sequelize.INTEGER,
+        groupsdeltalinks : Sequelize.TEXT('medium'),
+        usersdeltalink : Sequelize.TEXT,
+        lastfullsynctime : Sequelize.DATE,
+        lastsynctime : Sequelize.DATE,
+        lastsyncmode : Sequelize.STRING(16),
+        lastsyncstatus : Sequelize.STRING(16),
+        lastsyncmessage : Sequelize.TEXT
     }, {
         timestamps: false
     });
