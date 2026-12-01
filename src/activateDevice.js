@@ -589,7 +589,8 @@ function getEntraSignIn() {
 }
 
 function isSignInError(err) {
-    return !!err && err.name === 'SignInError' && Number.isInteger(err.status);
+    return !!err && err.name === 'SignInError' && Number.isInteger(err.status) &&
+        err.status >= Common.STATUS_ENTRA_SIGNIN_UNAVAILABLE && err.status <= Common.STATUS_ENTRA_USER_NOT_FOUND;
 }
 
 /**

@@ -169,7 +169,13 @@ var mainFunction = function(err, firstTimeLoad, partOfCluster) {
                     // Error handler (replaces legacy uncaughtException handling)
                     // Must be registered after all routes
                     app.use(function(err, req, res, next) {
-                        logger.error("Exception in http server: " + (err && err.stack || err));
+                        if (err && typeof err === 'object' && typeof err.type === 'string' && err.type.startsWith('entity.')) {
+                            // body-parser error: its message/stack may quote raw request-body bytes
+                            // (e.g. an Entra ID token), so log only type, status and route
+                            logger.error(`Request body error in http server: type: ${err.type}, status: ${err.status || err.statusCode}, route: ${req.method} ${String(req.originalUrl || req.url || '').split('?')[0]}`);
+                        } else {
+                            logger.error("Exception in http server: " + (err && err.stack || err));
+                        }
                         if (err && typeof err === 'object' && err.body !== undefined) {
                             // body-parser errors carry the raw request body; never echo it
                             // (it may hold credentials such as an Entra ID token)
