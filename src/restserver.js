@@ -8,6 +8,7 @@ var http = require('http');
 var accesslog = require('accesslog');
 var _ = require('underscore');
 var expressCompat = require('./expressCompat');
+const { redactMessage, redactUrlMiddleware } = require('./redactUrl');
 var expressShutdown = require('./expressShutdown');
 
 
@@ -145,6 +146,9 @@ var mainFunction = function(err, firstTimeLoad, partOfCluster) {
 
                     // Register compat middleware first (polyfills req.path, res.contentType, res.send)
                     app.use(expressCompat.compatMiddleware);
+                    // Before the parameter filter and the access log (both print req.url): redact an
+                    // entraIdToken in the URL. req.query keeps it, so /activate still rejects the request.
+                    app.use(redactUrlMiddleware);
 
                     // Create HTTP(S) server
                     var httpServer;
@@ -169,7 +173,18 @@ var mainFunction = function(err, firstTimeLoad, partOfCluster) {
                     // Error handler (replaces legacy uncaughtException handling)
                     // Must be registered after all routes
                     app.use(function(err, req, res, next) {
-                        logger.error("Exception in http server: " + (err && err.stack || err));
+                        if (err && typeof err === 'object' && typeof err.type === 'string' && err.type.startsWith('entity.')) {
+                            // body-parser error: its message/stack may quote raw request-body bytes
+                            // (e.g. an Entra ID token), so log only type, status and route
+                            logger.error(`Request body error in http server: type: ${err.type}, status: ${err.status || err.statusCode}, route: ${req.method} ${String(req.originalUrl || req.url || '').split('?')[0]}`);
+                        } else {
+                            logger.error("Exception in http server: " + (err && err.stack || err));
+                        }
+                        if (err && typeof err === 'object' && err.body !== undefined) {
+                            // body-parser errors carry the raw request body; never echo it
+                            // (it may hold credentials such as an Entra ID token)
+                            delete err.body;
+                        }
                         res.send(err);
                     });
 
@@ -207,13 +222,15 @@ var mainFunction = function(err, firstTimeLoad, partOfCluster) {
 
             var permittedMode = Common.parametersMapPermittedMode ? Common.parametersMapPermittedMode : false;
 
+            // the filter logs "url " + req.url: never let an entraIdToken reach the log
+            const loge = msg => logger.error(redactMessage(msg));
             urlFilterOpts = {
-                loge: logger.error,
+                loge: loge,
                 mode: filterModule.mode.URL,
                 permittedMode: permittedMode
             };
             bodyFilterOpts = {
-                loge: logger.error,
+                loge: loge,
                 mode: filterModule.mode.BODY,
                 permittedMode: permittedMode
             };
@@ -553,6 +570,8 @@ function setPublicServiceServer(server) {
     server.get('/setPasscode', setPasscode.func);
     server.get('/resetPasscode', resetPasscode.func);
     server.get('/activate', Activate.func);
+    // Microsoft Entra ID sign-in: entraIdToken only in the POST body (never in a URL)
+    server.post('/activate', Activate.func);
 
     generateAPIRoutes(server,'/client',require('./client').apiAccess);
 

@@ -960,4 +960,5 @@ PRIMARY KEY (maindomain)
 , "1.5.0.5.108": "ALTER TABLE users ADD COLUMN entra_oid varchar(64), ADD COLUMN entra_tid varchar(64);"
 , "1.5.0.5.109": "CREATE INDEX users_entra_oid ON users (entra_oid);"
 , "1.5.0.5.110": "ALTER TABLE entra_configs ADD COLUMN syncallusers int DEFAULT 0;"
+, "1.5.0.5.111": "CREATE TABLE IF NOT EXISTS entra_signin_configs (maindomain varchar(255) NOT NULL, enabled int DEFAULT 0, tenantids text, PRIMARY KEY (maindomain));"
 }

@@ -57,6 +57,67 @@ for (var mediaIdx = 0; mediaIdx < 10; mediaIdx++) {
     receiveSMSConstraints["MediaUrl" + mediaIdx] = twilioSmsUrl;
 }
 
+// /activate parameters, shared by GET (query) and POST (body).
+// email and deviceid are optional here because a POST carries them in the body and a GET
+// in the query (the filter checks query and body separately); the handler enforces them.
+var activateConstraints = {
+    "sessionid": constraints.sessionIdConstrOptional,
+    "email": constraints.userNameConstrOptional,
+    "deviceid": constraints.deviceIdConstrOptional,
+    "imsi": {
+        "format": "^[0-9a-zA-Z]+$|^$",
+        "length": {
+            "minimum": 0,
+            "maximum": 15
+        }
+    },
+    "hideNuboAppPackageName": constraints.packageNameConstrOptional,
+    "deviceName": constraints.ExcludeSpecialCharactersOptional,
+    "alreadyUser": constraints.Y_N_boolConstrOptional,
+    "first": constraints.ExcludeSpecialCharactersOptional,
+    "last": constraints.ExcludeSpecialCharactersOptional,
+    "title": constraints.openTextConstrOptional,
+    "deviceType": {
+        "presence": false,
+        "inclusion": ["iPhone", "iPad", "Web", "Android","Desktop"]
+    },
+    "silentActivation": {
+        "inclusion": {
+            "within": [" ", "true", "false"]
+        }
+    },
+    "signature": constraints.ExcludeSpecialCharactersOptional,
+    "regid": {
+        "presence": false,
+        "format": "^[.a-zA-Z0-9_\\-():]+$|^$",
+        "length": {
+            "minimum": 0,
+            "maximum": 255
+        }
+    },
+    "voipregid": {
+        "presence": false,
+        "format": "^[.a-zA-Z0-9_\\-():]+$|^$",
+        "length": {
+            "minimum": 0,
+            "maximum": 255
+        }
+    },
+    // client's public key for signed login tokens (PEM: base64, header/footer lines, newlines; or "null")
+    "public_key": {
+        "presence": false,
+        "format": "^[A-Za-z0-9+/=\\s-]*$",
+        "length": {
+            "minimum": 0,
+            "maximum": 8192
+        }
+    },
+    "playerVersion": constraints.playerVersionConstrOptional,
+    "additionalDeviceInfo": constraints.ExcludeSpecialCharactersOptional,
+    "captcha": {},
+    "phoneNumber": constraints.phoneNumberConstrOptional
+};
+
 var filter = {
     "rules": [{
         "path": "/favicon.ico"
@@ -1200,54 +1261,16 @@ var filter = {
         }
     }, {
         "path": "/activate",
-        "constraints": {
-            "sessionid": constraints.sessionIdConstrOptional,
-            "email": constraints.userNameConstrRequested,
-            "deviceid": constraints.deviceIdConstrRequested,
-            "imsi": {
-                "format": "^[0-9a-zA-Z]+$|^$",
+        // entraIdToken is not allowed in the query (token only in a POST body)
+        "constraints": activateConstraints,
+        "bodyConstraints": Object.assign({}, activateConstraints, {
+            "entraIdToken": {
+                "format": "^[A-Za-z0-9_\\-]+\\.[A-Za-z0-9_\\-]+\\.[A-Za-z0-9_\\-]*$",
                 "length": {
-                    "minimum": 0,
-                    "maximum": 15
+                    "maximum": 16384
                 }
-            },
-            "hideNuboAppPackageName": constraints.packageNameConstrOptional,
-            "deviceName": constraints.ExcludeSpecialCharactersOptional,
-            "alreadyUser": constraints.Y_N_boolConstrOptional,
-            "first": constraints.ExcludeSpecialCharactersOptional,
-            "last": constraints.ExcludeSpecialCharactersOptional,
-            "title": constraints.openTextConstrOptional,
-            "deviceType": {
-                "presence": false,
-                "inclusion": ["iPhone", "iPad", "Web", "Android","Desktop"]
-            },
-            "silentActivation": {
-                "inclusion": {
-                    "within": [" ", "true", "false"]
-                }
-            },
-            "signature": constraints.ExcludeSpecialCharactersOptional,
-            "regid": {
-                "presence": false,
-                "format": "^[.a-zA-Z0-9_\\-():]+$|^$",
-                "length": {
-                    "minimum": 0,
-                    "maximum": 255
-                }
-            },
-            "voipregid": {
-                "presence": false,
-                "format": "^[.a-zA-Z0-9_\\-():]+$|^$",
-                "length": {
-                    "minimum": 0,
-                    "maximum": 255
-                }
-            },
-            "playerVersion": constraints.playerVersionConstrOptional,
-            "additionalDeviceInfo": constraints.ExcludeSpecialCharactersOptional,
-            "captcha": {},
-            "phoneNumber": constraints.phoneNumberConstrOptional
-        },
+            }
+        }),
         "headerConstraints": {
             'x-client-ip': constraints.ipConstrRequested,
             'fe-user': constraints.ExcludeSpecialCharactersRequested,

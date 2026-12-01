@@ -34,6 +34,10 @@ var Common = {
     STATUS_INVALID_CREDENTIALS : 36,
     STATUS_PASSWORD_HISTORY_NOT_MATCH: 37,
     STATUS_PLUGIN_VALIDATION_ERROR: 38,
+    STATUS_ENTRA_SIGNIN_UNAVAILABLE: 40,
+    STATUS_ENTRA_TOKEN_INVALID: 41,
+    STATUS_ENTRA_TENANT_NOT_ALLOWED: 42,
+    STATUS_ENTRA_USER_NOT_FOUND: 43,
     STATUS_RESET_PASSCODE_PENDING : 100,
     STATUS_RESET_BIOMETRIC_PENDING : 101,
     STATUS_RESET_OTP_PENDING : 102,
@@ -91,6 +95,7 @@ var Common = {
     enableActiveDirectory : false,
     entraLoginUrl : 'https://login.microsoftonline.com',
     entraGraphUrl : 'https://graph.microsoft.com',
+    entraSignInClientIds : [],
     entraSync : 'Entra_Sync',
     imagesPath: "/opt/Android-Nougat",
     exchange_platformpath : "/home/sharon/storage/Android/ExchangePlatformKK/nuboplatform", //sharon

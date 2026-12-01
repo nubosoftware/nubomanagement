@@ -704,6 +704,18 @@ function initSequelize(dbname, user, password, host, port, options, callback,upg
         timestamps: false
     });
 
+    // Entra ID (Microsoft) app sign-in trust per organization
+    db.EntraSignInConfig = sequelize.define('entra_signin_configs', {
+        maindomain : {
+            type : Sequelize.STRING,
+            primaryKey : true
+        },
+        enabled : Sequelize.INTEGER,
+        tenantids : Sequelize.TEXT
+    }, {
+        timestamps: false
+    });
+
     // define app_rules Object
     db.AppRules = sequelize.define('app_rules', {
         ruleid: {
