@@ -88,6 +88,13 @@ var Common = {
     gwcontrolport : 8891,
     hostline : 'user@host',
     adSync : 'AD_Sync',
+    enableActiveDirectory : false,
+    entraLoginUrl : 'https://login.microsoftonline.com',
+    entraGraphUrl : 'https://graph.microsoft.com',
+    entraSync : {
+        cron : '0 */6 * * *',
+        timeZone : 'Etc/UTC',
+    },
     imagesPath: "/opt/Android-Nougat",
     exchange_platformpath : "/home/sharon/storage/Android/ExchangePlatformKK/nuboplatform", //sharon
     sessionTimeout : 600, // 10 minutes session timeout
