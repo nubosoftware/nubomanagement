@@ -103,6 +103,15 @@ var activateConstraints = {
             "maximum": 255
         }
     },
+    // client's public key for signed login tokens (PEM: base64, header/footer lines, newlines; or "null")
+    "public_key": {
+        "presence": false,
+        "format": "^[A-Za-z0-9+/=\\s-]*$",
+        "length": {
+            "minimum": 0,
+            "maximum": 8192
+        }
+    },
     "playerVersion": constraints.playerVersionConstrOptional,
     "additionalDeviceInfo": constraints.ExcludeSpecialCharactersOptional,
     "captcha": {},
