@@ -91,10 +91,7 @@ var Common = {
     enableActiveDirectory : false,
     entraLoginUrl : 'https://login.microsoftonline.com',
     entraGraphUrl : 'https://graph.microsoft.com',
-    entraSync : {
-        cron : '0 */6 * * *',
-        timeZone : 'Etc/UTC',
-    },
+    entraSync : 'Entra_Sync',
     imagesPath: "/opt/Android-Nougat",
     exchange_platformpath : "/home/sharon/storage/Android/ExchangePlatformKK/nuboplatform", //sharon
     sessionTimeout : 600, // 10 minutes session timeout

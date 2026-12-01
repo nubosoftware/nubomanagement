@@ -956,6 +956,7 @@ lastsyncstatus varchar(16),
 lastsyncmessage text,
 PRIMARY KEY (maindomain)
 );"
-, "1.5.0.5.107": "ALTER TABLE users ROW_FORMAT=DYNAMIC, ADD COLUMN entra_oid varchar(64), ADD COLUMN entra_tid varchar(64);"
-, "1.5.0.5.108": "CREATE INDEX users_entra_oid ON users (entra_oid);"
+, "1.5.0.5.107": "ALTER TABLE users ROW_FORMAT=DYNAMIC;"
+, "1.5.0.5.108": "ALTER TABLE users ADD COLUMN entra_oid varchar(64), ADD COLUMN entra_tid varchar(64);"
+, "1.5.0.5.109": "CREATE INDEX users_entra_oid ON users (entra_oid);"
 }
