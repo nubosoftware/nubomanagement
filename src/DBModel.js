@@ -692,6 +692,7 @@ function initSequelize(dbname, user, password, host, port, options, callback,upg
         alloweddomains : Sequelize.TEXT,
         deltasync : Sequelize.INTEGER,
         nestedgroups : Sequelize.INTEGER,
+        syncallusers : Sequelize.INTEGER,
         groupsdeltalinks : Sequelize.TEXT('medium'),
         usersdeltalink : Sequelize.TEXT,
         lastfullsynctime : Sequelize.DATE,
