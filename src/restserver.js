@@ -170,6 +170,11 @@ var mainFunction = function(err, firstTimeLoad, partOfCluster) {
                     // Must be registered after all routes
                     app.use(function(err, req, res, next) {
                         logger.error("Exception in http server: " + (err && err.stack || err));
+                        if (err && typeof err === 'object' && err.body !== undefined) {
+                            // body-parser errors carry the raw request body; never echo it
+                            // (it may hold credentials such as an Entra ID token)
+                            delete err.body;
+                        }
                         res.send(err);
                     });
 
@@ -553,6 +558,8 @@ function setPublicServiceServer(server) {
     server.get('/setPasscode', setPasscode.func);
     server.get('/resetPasscode', resetPasscode.func);
     server.get('/activate', Activate.func);
+    // Microsoft Entra ID sign-in: entraIdToken only in the POST body (never in a URL)
+    server.post('/activate', Activate.func);
 
     generateAPIRoutes(server,'/client',require('./client').apiAccess);
 

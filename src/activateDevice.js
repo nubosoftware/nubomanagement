@@ -31,8 +31,19 @@ async function activate(req, res) {
     try {
 
         // Read and validate input parameters
+        // Microsoft Entra ID sign-in: the ID token is accepted only in a POST body, never in a URL.
+        // Never log, store or echo the token.
+        const entraIdToken = req.params.entraIdToken;
+        const tokenInUrl = req.query && req.query.entraIdToken !== undefined;
+        if (tokenInUrl || (entraIdToken !== undefined && req.method !== 'POST')) {
+            throw new APIException("Invalid request", 1);
+        }
+        const useEntraToken = (entraIdToken !== undefined && entraIdToken !== '');
+        if (useEntraToken && typeof entraIdToken !== 'string') {
+            throw new APIException("Invalid request", 1);
+        }
         let email = req.params.email;
-        if (!email) {
+        if (!email && !useEntraToken) {
             throw new APIException("Invalid email", 1);
         }
         var deviceid = req.params.deviceid;
@@ -45,15 +56,30 @@ async function activate(req, res) {
         var clientIP = req.headers['x-client-ip'];
         checkDOS(clientIP);
 
-        // check that we do not need to re-direct user to another data center
-        await checkRedirection(email);
+        let entraIdentity = null;
+        if (useEntraToken) {
+            if (email) {
+                logger.info("Activate: entraIdToken given, email parameter ignored");
+            }
+            // resolveActivationUser verifies the token and calls checkRedirection itself
+            // (before the org/user lookup), so it is not called again below.
+            entraIdentity = await resolveEntraUser(entraIdToken, clientIP);
+            email = entraIdentity.email;
+            req.params.email = email;
+            req.params.entraSignIn = { tid: entraIdentity.tid, oid: entraIdentity.oid };
+            delete req.params.entraIdToken; // do not hand the token to plugins
+            logger.info(`Activate: Microsoft sign-in resolved user ${email}, tid: ${entraIdentity.tid}, oid: ${entraIdentity.oid}, ip: ${clientIP}`);
+        } else {
+            // check that we do not need to re-direct user to another data center
+            await checkRedirection(email);
+        }
 
         var deviceName = req.params.deviceName;
         if (deviceName == undefined || deviceName == '') {
             deviceName = "unknown";
         }
 
-        var phoneNumber = req.params.phoneNumber;
+        var phoneNumber = entraIdentity ? "" : req.params.phoneNumber;
         if (phoneNumber == undefined) {
             phoneNumber = "";
         }
@@ -70,7 +96,8 @@ async function activate(req, res) {
         var first = undefined,
             last = undefined,
             title = undefined;
-        var alreadyUser = req.params.alreadyUser;
+        // no sign-up with a Microsoft token: the user must already exist
+        var alreadyUser = entraIdentity ? 'Y' : req.params.alreadyUser;
         if (alreadyUser != 'Y') {
             // if this is a signup process, validate that signup is enabled and read signup parameters
             if (Common.disableSignup) {
@@ -292,6 +319,9 @@ async function activate(req, res) {
             deviceapprovaltype: deviceapprovaltype,
             message: "Activation link has been sent"
         };
+        if (entraIdentity) {
+            retObj.email = email;
+        }
         if (Common.changeClientURL && Common.changeClientURL != "") {
             retObj.mgmtURL = Common.changeClientURL;
         }
@@ -491,17 +521,23 @@ async function activate(req, res) {
 
         if (Common.isEnterpriseEdition()) {
             var appid = deviceid + "_" + token;
+            const auditExtra = {
+                dcname: Common.dcName,
+                devicetype: deviceType,
+                alreadyuser: alreadyUser,
+                deviceid: deviceid
+            };
+            if (entraIdentity) {
+                auditExtra.identifiedBy = 'entra';
+                auditExtra.tid = entraIdentity.tid;
+                auditExtra.oid = entraIdentity.oid;
+            }
             Common.getEnterprise().audit(appid, 'Activation request', clientIP, {
                 email: email,
                 firstname: first,
                 lastname: last,
                 title: title
-            }, {
-                dcname: Common.dcName,
-                devicetype: deviceType,
-                alreadyuser: alreadyUser,
-                deviceid: deviceid
-            });
+            }, auditExtra);
         }
 
 
@@ -530,6 +566,56 @@ async function activate(req, res) {
             logger.error(`Activate internal error: ${err}`, err);
         }
     }
+}
+
+/**
+ * The enterprise Entra sign-in module, or null when Microsoft sign-in is not available
+ * (not enterprise edition, enterprise module missing/unlicensed, or an older module).
+ */
+function getEntraSignIn() {
+    if (!Common.isEnterpriseEdition()) {
+        return null;
+    }
+    try {
+        const ent = Common.getEnterprise();
+        const entraSignIn = ent && ent.entraSignIn;
+        if (entraSignIn && typeof entraSignIn.resolveActivationUser === 'function') {
+            return entraSignIn;
+        }
+    } catch (err) {
+        logger.info(`Activate: enterprise module not available for Microsoft sign-in: ${err}`);
+    }
+    return null;
+}
+
+function isSignInError(err) {
+    return !!err && err.name === 'SignInError' && Number.isInteger(err.status);
+}
+
+/**
+ * Resolve the Nubo user of a Microsoft Entra ID token.
+ * @returns {Promise<{email: string, tid: string, oid: string}>}
+ * @throws APIException (status 40-43), RedirectException (from checkRedirection), other errors are internal
+ */
+async function resolveEntraUser(entraIdToken, clientIP) {
+    const entraSignIn = getEntraSignIn();
+    if (!entraSignIn) {
+        logger.info(`Activate: Microsoft sign-in is not available (no enterprise module), ip: ${clientIP}`);
+        throw new APIException("Microsoft sign-in is not available", Common.STATUS_ENTRA_SIGNIN_UNAVAILABLE);
+    }
+    let r;
+    try {
+        r = await entraSignIn.resolveActivationUser(entraIdToken, { clientIP, checkRedirection });
+    } catch (err) {
+        if (isSignInError(err)) {
+            throw new APIException(err.message, err.status);
+        }
+        throw err;
+    }
+    if (!r || typeof r.email !== 'string' || !r.email) {
+        throw new Error("resolveActivationUser returned no email");
+    }
+    return r;
 }
 
 /*
@@ -626,5 +712,6 @@ async function checkRedirection(email) {
 
 
 module.exports = {
-    func: activate
+    func: activate,
+    checkRedirection
 }
