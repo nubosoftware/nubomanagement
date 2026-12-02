@@ -965,11 +965,13 @@ async function startSessionImp(startSessionParams) {
                                     const sso = Common.getEnterprise && Common.getEnterprise() && Common.getEnterprise().entraSso;
                                     if (sso) {
                                         // bounded: on timeout the session goes on; the work may finish in the background
+                                        // (aborting tells it not to deliver a new certificate bundle that the platform could miss)
                                         let ssoTimer;
-                                        const ssoWork = sso.prepareSession({ email, deviceId: deviceID, logger })
+                                        const ssoAbort = new AbortController();
+                                        const ssoWork = sso.prepareSession({ email, deviceId: deviceID, logger, signal: ssoAbort.signal })
                                             .then(res => ({ res }), err => ({ err }));
                                         const ssoOut = await Promise.race([ssoWork, new Promise(resolve => {
-                                            ssoTimer = setTimeout(() => resolve(null), 10000);
+                                            ssoTimer = setTimeout(() => { ssoAbort.abort(); resolve(null); }, 10000);
                                         })]);
                                         clearTimeout(ssoTimer);
                                         if (!ssoOut) {
