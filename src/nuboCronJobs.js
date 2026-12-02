@@ -195,6 +195,13 @@ var validator = function() {
             },
             '4': {},
             '5': {},
+            // enterprise jobs: Entra sync and Entra SSO CRL refresh (parameter: the organization)
+            '6': {
+                '0': constraints.adDomainNameConstrRequested
+            },
+            '7': {
+                '0': constraints.adDomainNameConstrRequested
+            },
             '10': {},
         }
     };
