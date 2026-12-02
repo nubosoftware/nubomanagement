@@ -964,8 +964,22 @@ async function startSessionImp(startSessionParams) {
                                 try {
                                     const sso = Common.getEnterprise && Common.getEnterprise() && Common.getEnterprise().entraSso;
                                     if (sso) {
-                                        const ssoRes = await sso.prepareSession({ email, deviceId: deviceID, logger });
-                                        logger.info(`${tag} entra sso: action: ${ssoRes && ssoRes.action}`);
+                                        // bounded: on timeout the session goes on; the work may finish in the background
+                                        let ssoTimer;
+                                        const ssoWork = sso.prepareSession({ email, deviceId: deviceID, logger })
+                                            .then(res => ({ res }), err => ({ err }));
+                                        const ssoOut = await Promise.race([ssoWork, new Promise(resolve => {
+                                            ssoTimer = setTimeout(() => resolve(null), 10000);
+                                        })]);
+                                        clearTimeout(ssoTimer);
+                                        if (!ssoOut) {
+                                            logger.error(`${tag} entraSso.prepareSession timed out (session continues)`);
+                                            ssoWork.then(o => o.err && logger.error(`${tag} entra sso: prepareSession failed late: ${o.err}`, o.err));
+                                        } else if (ssoOut.err) {
+                                            throw ssoOut.err;
+                                        } else {
+                                            logger.info(`${tag} entra sso: action: ${ssoOut.res && ssoOut.res.action}`);
+                                        }
                                     }
                                 } catch (err) {
                                     logger.error(`${tag} entra sso: prepareSession failed (session continues): ${err}`, err);

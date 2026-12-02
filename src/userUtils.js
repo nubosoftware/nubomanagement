@@ -607,7 +607,7 @@ function buildAppRestrictionsXml(paramValues) {
     let entries = [];
     for (var prop in paramValues) {
         if (paramValues.hasOwnProperty(prop)) {
-            logger.info(`addAppRestrictionsToDevice. prop: ${prop}`);
+            logger.info(`buildAppRestrictionsXml. prop: ${prop}`);
             entries.push({
                 _attributes: {
                     key: prop,
