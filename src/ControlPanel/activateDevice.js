@@ -112,6 +112,8 @@ async function deleteDevice(req,res) {
             }
         });
 
+        require('../entraSsoHook.js').notify('onDeviceDeleted', email, imei, 'device-deleted');
+
         eventLog.logAdminEvent(adminLogin, EV_CONST.EV_DELETE_DEVICE, email, maindomain,
             `Deleted device ${imei} of user ${email}`, EV_CONST.WARN);
 

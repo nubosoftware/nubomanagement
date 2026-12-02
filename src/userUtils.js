@@ -2589,6 +2589,8 @@ function deleteUserDeviceStorage(email, deviceId, callback) {
             logger.error(`deleteUserDeviceStorage failed: ${err}`);
         } else {
             logger.info(`deleteUserDeviceStorage completed successfully for ${email}:${deviceId}`);
+            // the device keystore is gone: its Entra SSO certificate must not stay valid
+            require('./entraSsoHook.js').notify('onDeviceDeleted', email, deviceId, 'device-wiped');
         }
         callback(err);
     });
