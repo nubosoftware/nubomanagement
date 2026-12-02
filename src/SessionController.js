@@ -957,6 +957,21 @@ async function startSessionImp(startSessionParams) {
                                 }
                             }
 
+                            // Entra in-session SSO: certificate bundle and Outlook config into the device updates
+                            // folder (copied into the session by the platform). A failure never blocks the session.
+                            if (sessionType == SESSION_TYPE_MOBILE && Common.platformType == "docker" &&
+                                Common.isEnterpriseEdition && Common.isEnterpriseEdition()) {
+                                try {
+                                    const sso = Common.getEnterprise && Common.getEnterprise() && Common.getEnterprise().entraSso;
+                                    if (sso) {
+                                        const ssoRes = await sso.prepareSession({ email, deviceId: deviceID, logger });
+                                        logger.info(`${tag} entra sso: action: ${ssoRes && ssoRes.action}`);
+                                    }
+                                } catch (err) {
+                                    logger.error(`${tag} entra sso: prepareSession failed (session continues): ${err}`, err);
+                                }
+                            }
+
                             // attach to platform
                             logger.logTime(`${tag} before attachUser`);
                             try {
