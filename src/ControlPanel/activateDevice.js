@@ -265,6 +265,7 @@ function activateDeviceToDB(res, email, imei, activate, adminEmail, maindomain) 
                 imei : imei
             }
         }).then(function() {
+             require('../entraSsoHook.js').notify('onDeviceDeleted', email, imei, 'device-disabled');
              addUserDeviceToSuspendList(email, imei);
              eventLog.logAdminEvent(adminEmail, EV_CONST.EV_DEACTIVATE_DEVICE, email, maindomain,
                 `Disabled device ${imei} of user ${email}`, EV_CONST.WARN);

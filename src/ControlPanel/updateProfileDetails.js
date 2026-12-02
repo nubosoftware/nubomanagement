@@ -123,7 +123,7 @@ function updateProfileDetailsInDB(res, first, last, officePhone, mobilePhone, ma
                 eventLog.logAdminEvent(adminEmail, EV_CONST.EV_PASSWORD_CHANGE, email, domain,
                     `Admin changed password for user ${email}`, EV_CONST.WARN);
             }
-            if (newIsActive === 0) {
+            if (newIsActive === 0 && prevIsActive !== 0) {
                 require('../entraSsoHook.js').notify('onUserDisabled', email, 'user-disabled');
             }
             if (newIsActive !== undefined && newIsActive !== prevIsActive) {
