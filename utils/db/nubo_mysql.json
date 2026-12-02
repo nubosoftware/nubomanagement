@@ -961,4 +961,7 @@ PRIMARY KEY (maindomain)
 , "1.5.0.5.109": "CREATE INDEX users_entra_oid ON users (entra_oid);"
 , "1.5.0.5.110": "ALTER TABLE entra_configs ADD COLUMN syncallusers int DEFAULT 0;"
 , "1.5.0.5.111": "CREATE TABLE IF NOT EXISTS entra_signin_configs (maindomain varchar(255) NOT NULL, enabled int DEFAULT 0, tenantids text, PRIMARY KEY (maindomain));"
+, "1.5.0.5.112": "ALTER TABLE users ADD COLUMN entra_upn varchar(255);"
+, "1.5.0.5.113": "CREATE TABLE IF NOT EXISTS entra_sso_configs (maindomain varchar(255) NOT NULL, enabled int DEFAULT 0, source varchar(32) DEFAULT 'nubo-ca', cakey text, cacert text, crlnumber int DEFAULT 0, crl blob, updatedat datetime, PRIMARY KEY (maindomain));"
+, "1.5.0.5.114": "CREATE TABLE IF NOT EXISTS entra_sso_certs (serial varchar(40) NOT NULL, maindomain varchar(255), email varchar(255), deviceid varchar(255), entra_oid varchar(64), notbefore datetime, notafter datetime, revokedat datetime NULL, reason varchar(64) NULL, removaldone int DEFAULT 0, PRIMARY KEY (serial), INDEX entra_sso_certs_user (maindomain, email, deviceid));"
 }
