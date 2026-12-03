@@ -96,6 +96,9 @@ var Common = {
     entraLoginUrl : 'https://login.microsoftonline.com',
     entraGraphUrl : 'https://graph.microsoft.com',
     entraSignInClientIds : [],
+    adminMicrosoftLogin : false,
+    adminMicrosoftLoginClientId : "",
+    adminMicrosoftLoginTenant : "organizations",
     entraSync : 'Entra_Sync',
     imagesPath: "/opt/Android-Nougat",
     exchange_platformpath : "/home/sharon/storage/Android/ExchangePlatformKK/nuboplatform", //sharon
