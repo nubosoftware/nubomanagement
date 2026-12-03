@@ -712,6 +712,7 @@ function initSequelize(dbname, user, password, host, port, options, callback,upg
             primaryKey : true
         },
         enabled : Sequelize.INTEGER,
+        adminenabled : Sequelize.INTEGER,
         tenantids : Sequelize.TEXT
     }, {
         timestamps: false

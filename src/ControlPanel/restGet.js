@@ -137,11 +137,98 @@ function reportAdminSessionTimeout(req, res) {
     });
 }
 
+// ---- Microsoft Entra ID admin portal login (enterprise entraAdminLogin). Never log, store or echo the ID token. ----
+
+// Generic messages for the login page; the reason goes to the log only.
+const ENTRA_ADMIN_MESSAGES = {
+    40: "Microsoft sign-in unavailable",
+    41: "Microsoft sign-in failed",
+    42: "Microsoft sign-in not allowed",
+    43: "No matching administrator",
+};
+let entraAdminInactiveWarned = false;
+
+/** The enterprise admin-login module, or null (community edition, module missing/unlicensed, older module). */
+function getEntraAdminLogin() {
+    let m = null;
+    if (Common.isEnterpriseEdition()) {
+        try {
+            const ent = Common.getEnterprise();
+            const mod = ent && ent.entraAdminLogin;
+            if (mod && typeof mod.resolve === 'function' && typeof mod.isActive === 'function') {
+                m = mod;
+            }
+        } catch (err) {
+            logger.info(`entra admin login: enterprise module not available: ${err}`);
+        }
+    }
+    if (Common.adminMicrosoftLogin === true && !entraAdminInactiveWarned && (!m || !m.isActive(Common))) {
+        entraAdminInactiveWarned = true;
+        logger.warn(`entra admin login: adminMicrosoftLogin is on but the feature is inactive (${m ? 'adminMicrosoftLoginClientId must be a GUID and adminMicrosoftLoginTenant "organizations" or a GUID' : 'no enterprise module'})`);
+    }
+    return m;
+}
+
+function isEntraSignInError(err) {
+    return !!err && err.name === 'SignInError' && Number.isInteger(err.status) &&
+        err.status >= Common.STATUS_ENTRA_SIGNIN_UNAVAILABLE && err.status <= Common.STATUS_ENTRA_USER_NOT_FOUND;
+}
+
+/** Client IP for the nonce rate limit: set by the frontend proxy; the socket address when called directly. */
+function entraClientIP(req) {
+    return req.headers['x-client-ip'] || (req.socket && req.socket.remoteAddress) || (req.connection && req.connection.remoteAddress) || '';
+}
+
+/** POST api/auth/config (no login): what the admin login page needs to show the Microsoft button. */
+function adminAuthConfig(req, res) {
+    let cfg = { microsoftLogin: false };
+    const m = getEntraAdminLogin();
+    if (m) {
+        try {
+            cfg = m.publicConfig(Common);
+        } catch (err) {
+            logger.error(`adminAuthConfig: ${err}`);
+            cfg = { microsoftLogin: false };
+        }
+    }
+    res.send(Object.assign({ status: Common.STATUS_OK }, cfg));
+    res.end();
+}
+
+/** POST api/auth/entraNonce { deviceid } (no login): a one-time login nonce bound to this browser's deviceid. */
+async function adminEntraNonce(req, res) {
+    const m = getEntraAdminLogin();
+    let status = Common.STATUS_ENTRA_SIGNIN_UNAVAILABLE;
+    try {
+        if (m && m.isActive(Common)) {
+            const nonce = await m.createNonce(Common, req.params.deviceid, entraClientIP(req));
+            res.send({ status: Common.STATUS_OK, nonce });
+            res.end();
+            return;
+        }
+    } catch (err) {
+        if (isEntraSignInError(err)) {
+            status = err.status;
+        } else {
+            logger.error(`adminEntraNonce: ${err}`);
+            res.send({ status: Common.STATUS_ERROR, message: "Internal error" });
+            res.end();
+            return;
+        }
+    }
+    res.send({ status, message: ENTRA_ADMIN_MESSAGES[status] });
+    res.end();
+}
+
 async function loginWebAdminAsync(req, res, arg1) {
     // logger.info(`loginWebAdminAsync: ${JSON.stringify(req.params)}`);
     let status = Common.STATUS_ERROR;
     let message = 'Internal error';
     let activationkey = req.params.activationkey;
+    let entraLogin = false;     // Microsoft path: no password check, no reset step, attempts neither counted nor reset
+    let entraNonce = null;
+    let entraEmail = null;
+    let entraDomain = null;
     try {
         let userName = req.params.userName;
         let password = req.params.password;
@@ -151,7 +238,41 @@ async function loginWebAdminAsync(req, res, arg1) {
             password = "reset";
             resetPassword = true;
         }
-        if (!userName || (!password && !passwordHash)) {
+        // Microsoft Entra ID login: the ID token (POST body only) replaces userName + password
+        const entraIdToken = req.params.entraIdToken;
+        entraLogin = (entraIdToken !== undefined && entraIdToken !== '');
+        if (entraLogin) {
+            const entraAdminLogin = getEntraAdminLogin();
+            const tokenInUrl = req.query && req.query.entraIdToken !== undefined;
+            if (resetPassword || typeof entraIdToken !== 'string' || tokenInUrl || req.method !== 'POST') {
+                status = Common.STATUS_ENTRA_TOKEN_INVALID;
+                logger.info(`loginWebAdminAsync: Microsoft login rejected: invalid request (reset: ${resetPassword}, method: ${req.method}, token in URL: ${!!tokenInUrl})`);
+            } else if (!entraAdminLogin) {
+                status = Common.STATUS_ENTRA_SIGNIN_UNAVAILABLE;
+            } else {
+                try {
+                    const r = await entraAdminLogin.resolve(Common, entraIdToken, { clientIP: entraClientIP(req), deviceid: req.params.deviceid });
+                    userName = r.email;
+                    entraNonce = r.nonce;
+                    entraEmail = r.email;
+                    logger.info(`loginWebAdminAsync: Microsoft login resolved admin ${userName}, tid: ${r.tid}, oid: ${r.oid}`);
+                } catch (err) {
+                    if (!isEntraSignInError(err)) {
+                        throw err;
+                    }
+                    status = err.status;
+                    if (err.email) {
+                        entraEmail = err.email;
+                        entraDomain = err.domain;
+                    }
+                }
+            }
+            if (!entraNonce) {
+                message = ENTRA_ADMIN_MESSAGES[status];
+                throw message;
+            }
+        }
+        if (!entraLogin && (!userName || (!password && !passwordHash))) {
             res.send({
                 status: '0',
                 message: "Invalid parameters"
@@ -295,8 +416,8 @@ async function loginWebAdminAsync(req, res, arg1) {
         }
 
 
-        // Update password if reset
-        if (resetpasscodeResult === 1) {
+        // Update password if reset (password path only: a Microsoft login ignores resetpasscode)
+        if (!entraLogin && resetpasscodeResult === 1) {
             const newPassword = req.params.setPassword;
             if (!newPassword || newPassword.length < 1) {
                 status = Common.STATUS_PASSWORD_NOT_MATCH;
@@ -343,8 +464,8 @@ async function loginWebAdminAsync(req, res, arg1) {
             });
         }
 
-        // Validate passcode
-        if (!isValidPasscode) {
+        // Validate passcode (password path only)
+        if (!entraLogin && !isValidPasscode) {
             const hashedPasscode = passwordHash ? passwordHash : setPasscode.hashPassword(password, passcodeSalt);
             if (dbPasscode === hashedPasscode) {
                 isValidPasscode = true;
@@ -483,6 +604,18 @@ async function loginWebAdminAsync(req, res, arg1) {
             }
         }
 
+        if (entraLogin) {
+            // Single use, consumed only now that a login token is issued (the activation wait and the 203 retry
+            // keep it). Only the request that deletes the nonce continues: a concurrent replay gets 41.
+            if (!(await getEntraAdminLogin().consumeNonce(Common, entraNonce))) {
+                status = Common.STATUS_ENTRA_TOKEN_INVALID;
+                message = ENTRA_ADMIN_MESSAGES[status];
+                entraDomain = selectedDomain;
+                logger.info(`loginWebAdminAsync: Microsoft login rejected: nonce already used, admin ${userName}`);
+                throw message;
+            }
+        }
+
         // Create new login token
         login = await new Promise((resolve, reject) => {
             new Login(null, (err, newLogin) => {
@@ -535,7 +668,8 @@ async function loginWebAdminAsync(req, res, arg1) {
         logger.info(`loginWebAdmin: ${message}`);
         
         // Log successful admin login event
-        const loginInfo = `Admin successful login, domain: ${selectedDomain}, device: ${deviceName || 'Web Browser'}`;
+        const loginInfo = entraLogin ? `Admin successful login (Microsoft), domain: ${selectedDomain}, device: ${deviceName || 'Web Browser'}` :
+            `Admin successful login, domain: ${selectedDomain}, device: ${deviceName || 'Web Browser'}`;
         eventLog.createEvent(EV_CONST.EV_LOGIN, userName, selectedDomain, loginInfo, EV_CONST.INFO);
         
         res.send({
@@ -555,16 +689,24 @@ async function loginWebAdminAsync(req, res, arg1) {
             deviceTypes: Common.getDeviceTypes(),
             siteAdmin: siteAdmin === 1,
             siteAdminDomain: siteAdmin === 1 ? Common.siteAdminDomain : null,
-            permissions: permissions.getJSON()
+            permissions: permissions.getJSON(),
+            email: entraLogin ? userName : undefined
         });
         res.end();
 
     } catch (err) {
         logger.info(`loginWebAdminAsync error: ${err}`);
+        if (entraLogin && entraEmail && status >= Common.STATUS_ENTRA_TOKEN_INVALID && status <= Common.STATUS_ENTRA_USER_NOT_FOUND) {
+            eventLog.createEvent(EV_CONST.EV_LOGIN_FAILED, entraEmail, entraDomain || '',
+                `Admin Microsoft login rejected: ${ENTRA_ADMIN_MESSAGES[status]}, device: ${req.params.deviceName || 'Web Browser'}`, EV_CONST.WARN);
+        }
         res.send({
             status: status,
             message: message,
-            activationkey: status === Common.STATUS_ADMIN_ACTIVATION_PENDING ? activationkey : undefined
+            activationkey: status === Common.STATUS_ADMIN_ACTIVATION_PENDING ? activationkey : undefined,
+            // Microsoft path only: the page never typed an email; it needs it to poll api/auth/validate (200) and
+            // for the locked-admin wait / "Resend Unlock Email" (4)
+            email: entraLogin && (status === Common.STATUS_ADMIN_ACTIVATION_PENDING || status === Common.STATUS_PASSWORD_LOCK) ? entraEmail : undefined
         });
         res.end();
     }
@@ -1160,6 +1302,10 @@ var apiAccess = function(req, res,next) {
             adminLoginGetSalt(req,res);
         } else if (arg1 == "sessionTimeout") {
             reportAdminSessionTimeout(req,res);
+        } else if (arg1 == "config") {
+            adminAuthConfig(req,res);
+        } else if (arg1 == "entraNonce") {
+            adminEntraNonce(req,res);
         } else {
             loginWebAdminAsync(req, res,arg1);
         }
