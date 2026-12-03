@@ -145,6 +145,7 @@ function initSequelize(dbname, user, password, host, port, options, callback,upg
         recording: Sequelize.INTEGER,
         entra_oid: Sequelize.STRING(64),
         entra_tid: Sequelize.STRING(64),
+        entra_upn: Sequelize.STRING,
     }, {
         timestamps: false
     });
@@ -712,6 +713,50 @@ function initSequelize(dbname, user, password, host, port, options, callback,upg
         },
         enabled : Sequelize.INTEGER,
         tenantids : Sequelize.TEXT
+    }, {
+        timestamps: false
+    });
+
+    // Entra ID in-session SSO: per-org CA / CRL and issued per-device certificates
+    db.EntraSsoConfig = sequelize.define('entra_sso_configs', {
+        maindomain : {
+            type : Sequelize.STRING,
+            primaryKey : true
+        },
+        enabled : Sequelize.INTEGER,
+        source : {
+            type : Sequelize.STRING(32),
+            defaultValue : 'nubo-ca'
+        },
+        cakey : Sequelize.TEXT, // encrypted
+        cacert : Sequelize.TEXT, // PEM
+        crlnumber : {
+            type : Sequelize.INTEGER,
+            defaultValue : 0
+        },
+        crl : Sequelize.BLOB,
+        updatedat : Sequelize.DATE
+    }, {
+        timestamps: false
+    });
+
+    db.EntraSsoCert = sequelize.define('entra_sso_certs', {
+        serial : {
+            type : Sequelize.STRING(40),
+            primaryKey : true
+        },
+        maindomain : Sequelize.STRING,
+        email : Sequelize.STRING,
+        deviceid : Sequelize.STRING,
+        entra_oid : Sequelize.STRING(64),
+        notbefore : Sequelize.DATE,
+        notafter : Sequelize.DATE,
+        revokedat : Sequelize.DATE,
+        reason : Sequelize.STRING(64),
+        removaldone : {
+            type : Sequelize.INTEGER,
+            defaultValue : 0
+        }
     }, {
         timestamps: false
     });

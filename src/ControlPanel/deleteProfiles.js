@@ -100,6 +100,7 @@ function deleteProfilesFromDB(domain, res, email, callback) {
         }
     }).then(function() {
 
+        require('../entraSsoHook.js').notify('onUserDeleted', email);
         deleteUserApps(res, email, function(err) {
             if (err) {
                 callback(err);

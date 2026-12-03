@@ -621,6 +621,16 @@ function setPublicServiceServer(server) {
     server.get('/getResource', getResource.getResource);
     server.post('/receiveSMS', SmsNotification.receiveSMS);
     //server.get('/NotificationsWidget', require('./NotificationsWidget.js').get);
+    // Entra in-session SSO CRL (public, unauthenticated: Entra and devices fetch it). The enterprise handler
+    // validates the name and answers 200 (DER) or 404.
+    server.get('/entra/crl/:file', function(req, res, next) {
+        if (Common.isEnterpriseEdition() && Common.getEnterprise().entraSsoCrl) {
+            Common.getEnterprise().entraSsoCrl(req, res);
+        } else {
+            res.writeHead(404, { "Content-Type": "text/plain" });
+            res.end("Not found\n");
+        }
+    });
     server.get("/status", function(req, res, next) {
             res.writeHead(200, {
                 "Content-Type": "text/plain"

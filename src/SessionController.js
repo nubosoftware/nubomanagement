@@ -957,6 +957,37 @@ async function startSessionImp(startSessionParams) {
                                 }
                             }
 
+                            // Entra in-session SSO: certificate bundle and Outlook config into the device updates
+                            // folder (copied into the session by the platform). A failure never blocks the session.
+                            if (sessionType == SESSION_TYPE_MOBILE && Common.platformType == "docker" &&
+                                Common.isEnterpriseEdition && Common.isEnterpriseEdition()) {
+                                try {
+                                    const sso = Common.getEnterprise && Common.getEnterprise() && Common.getEnterprise().entraSso;
+                                    if (sso) {
+                                        // bounded: on timeout the session goes on; the work may finish in the background
+                                        // (aborting tells it not to deliver a new certificate bundle that the platform could miss)
+                                        let ssoTimer;
+                                        const ssoAbort = new AbortController();
+                                        const ssoWork = sso.prepareSession({ email, deviceId: deviceID, logger, signal: ssoAbort.signal })
+                                            .then(res => ({ res }), err => ({ err }));
+                                        const ssoOut = await Promise.race([ssoWork, new Promise(resolve => {
+                                            ssoTimer = setTimeout(() => { ssoAbort.abort(); resolve(null); }, 10000);
+                                        })]);
+                                        clearTimeout(ssoTimer);
+                                        if (!ssoOut) {
+                                            logger.error(`${tag} entraSso.prepareSession timed out (session continues)`);
+                                            ssoWork.then(o => o.err && logger.error(`${tag} entra sso: prepareSession failed late: ${o.err}`, o.err));
+                                        } else if (ssoOut.err) {
+                                            throw ssoOut.err;
+                                        } else {
+                                            logger.info(`${tag} entra sso: action: ${ssoOut.res && ssoOut.res.action}`);
+                                        }
+                                    }
+                                } catch (err) {
+                                    logger.error(`${tag} entra sso: prepareSession failed (session continues): ${err}`, err);
+                                }
+                            }
+
                             // attach to platform
                             logger.logTime(`${tag} before attachUser`);
                             try {

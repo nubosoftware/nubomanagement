@@ -278,9 +278,9 @@ function deleteOrg(req,res) {
             });
         },
         (cb) => {
-            // delete the org's Microsoft Entra ID rows (sign-in trust and directory sync config).
+            // delete the org's Microsoft Entra ID rows (sign-in trust, directory sync config, SSO CA and certificates).
             // Guarded: the models may be undefined.
-            const models = [Common.db.EntraSignInConfig, Common.db.EntraConfig].filter(m => m);
+            const models = [Common.db.EntraSignInConfig, Common.db.EntraConfig, Common.db.EntraSsoConfig, Common.db.EntraSsoCert].filter(m => m);
             async.eachSeries(models, (model, cb) => {
                 model.destroy({
                     where : {

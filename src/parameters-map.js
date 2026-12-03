@@ -1718,6 +1718,18 @@ var filter = {
     },
 
     {
+        // Entra in-session SSO CRL: /entra/crl/<maindomain>.crl (name validated by the route: ^[a-z0-9.-]+\.crl$)
+        "regex": true,
+        "path": "/entra/crl/.*",
+        "constraints": {
+        },
+        "headerConstraints": {
+        },
+        "bodyConstraints": {
+        }
+    },
+
+    {
         "regex": true,
         "path": "/api/.*|/client/.*|^/appstore/|^/html/",
         "constraints": {

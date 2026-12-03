@@ -204,7 +204,7 @@ var excludeList = {
         '/checkStatus': 1,
         '/receiveSMS': 1,
     },
-    'NOLOGIN_REGEX': /^\/appstore\/|^\/html\/|^\/api\/plugin\/|^\/client\//,
+    'NOLOGIN_REGEX': /^\/appstore\/|^\/html\/|^\/api\/plugin\/|^\/client\/|^\/entra\/crl\//,
     // Plugin public routes authenticate their callers themselves (api keys,
     // signed tokens), and are called directly by internal services (platform)
     // that hold no frontend credentials - so they are exempt from FRONTEND_AUTH

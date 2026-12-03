@@ -178,6 +178,7 @@ function activateProfilesToDB(res, email, domain, activate, callback) {
                 email : email
             }
         }).then(function() {
+            require('../entraSsoHook.js').notify('onUserDisabled', email, 'user-disabled');
             // add all the sessions of the user to suspend list
             Common.redisClient.smembers('usersess_' + email, function(err, replies) {
                 if (err) {

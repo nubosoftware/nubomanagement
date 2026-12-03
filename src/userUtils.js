@@ -597,25 +597,17 @@ function AddAppStoreSettingsToNewDevice(regEmail, deviceid,cb) {
 }
 
 /**
- * Add app restriction (app configuration) file to specific device
- * @param {} email
- * @param {*} deviceid
- * @param {*} packageName
- * @param {*} values
+ * Build an Android app restrictions (managed configuration) XML: one string entry per property of paramValues.
+ * An empty object gives a restrictions element with no entries.
+ * @param {Object} paramValues
+ * @returns {string}
  */
-async function addAppRestrictionsToDevice(email,deviceid,packageName,paramValues) {
+function buildAppRestrictionsXml(paramValues) {
     const convert = require('xml-js');
     let entries = [];
-    logger.info("addAppRestrictionsToDevice. email: "+email+" deviceid: "+deviceid+" packageName: "+packageName+" paramValues: "+JSON.stringify(paramValues));
-    // let testObj = JSON.parse(JSON.stringify(paramValues));
-
-    // Object.keys(testObj).forEach(function(prop,index) {
-    //     logger.info("addAppRestrictionsToDevice. prop: "+prop+" value: "+testObj[prop]);
-    // });
-
     for (var prop in paramValues) {
         if (paramValues.hasOwnProperty(prop)) {
-            logger.info(`addAppRestrictionsToDevice. prop: ${prop}`);
+            logger.info(`buildAppRestrictionsXml. prop: ${prop}`);
             entries.push({
                 _attributes: {
                     key: prop,
@@ -631,29 +623,55 @@ async function addAppRestrictionsToDevice(email,deviceid,packageName,paramValues
             entry: entries
         }
     };
+    return convert.js2xml(obj, { compact: true, spaces: 2 });
+}
 
-    let xmlStr = convert.js2xml(obj, { compact: true, spaces: 2 });
-
-    let folderParams = await mountUserData(email,deviceid,true);
-    //system/users/10/res_com.microsoft.office.outlook.xml
-    let folderLocal = commonUtils.buildPath(folderParams.updatesFolder,"system","users","10");
-    let folderAndroid = commonUtils.buildPath("system","users","10");
+/**
+ * Write a file into the device user-data "updates" folder. The platform copies it into the session at
+ * androidPath (under /data) before Android starts, keeping its uid/gid/mode, together with its folder.
+ * @param {string} email
+ * @param {string} deviceId
+ * @param {string} androidPath absolute path under /data, e.g. "/system/users/10/res_<package>.xml"
+ * @param {string|Buffer} content
+ * @param {{uid: number, gid: number, mode: string, dirMode?: string}} owner file owner and mode; the folder gets
+ *        the same owner and dirMode (default '700')
+ */
+async function writeDeviceUpdateFile(email, deviceId, androidPath, content, { uid, gid, mode, dirMode = '700' }) {
+    const segs = String(androidPath).split('/').filter(Boolean);
+    const fileName = segs.pop();
+    if (!fileName || !segs.length || segs.some(s => s === '..' || s === '.') || fileName === '..' || fileName === '.') {
+        throw new Error(`writeDeviceUpdateFile: invalid android path: ${androidPath}`);
+    }
+    let folderParams = await mountUserData(email,deviceId,true);
+    let folderLocal = commonUtils.buildPath(folderParams.updatesFolder,...segs);
+    let folderAndroid = commonUtils.buildPath(...segs);
     folderParams.updateFiles.push(folderAndroid);
     await fsp.mkdir(folderLocal,{recursive: true});
-    await fsp.chown(folderLocal,1000,1000);
-    await fsp.chmod(folderLocal,'700');
+    await fsp.chown(folderLocal,uid,gid);
+    await fsp.chmod(folderLocal,dirMode);
 
-    let fileName = `res_${packageName}.xml`;
     let fileLocal = commonUtils.buildPath(folderLocal,fileName);
     let fileAndroid = commonUtils.buildPath(folderAndroid,fileName);
     folderParams.updateFiles.push(fileAndroid);
-    //logger.info(`addAppRestrictionsToDevice. ${fileLocal}: ${xmlStr}`);
-    await fsp.writeFile(fileLocal,xmlStr);
-    await fsp.chown(fileLocal,1000,1000);
-    await fsp.chmod(fileLocal,'600');
+    await fsp.writeFile(fileLocal,content);
+    await fsp.chown(fileLocal,uid,gid);
+    await fsp.chmod(fileLocal,mode);
 
     await unMountUserData(folderParams);
+}
 
+/**
+ * Add app restriction (app configuration) file to specific device
+ * @param {} email
+ * @param {*} deviceid
+ * @param {*} packageName
+ * @param {*} values
+ */
+async function addAppRestrictionsToDevice(email,deviceid,packageName,paramValues) {
+    logger.info("addAppRestrictionsToDevice. email: "+email+" deviceid: "+deviceid+" packageName: "+packageName+" paramValues: "+JSON.stringify(paramValues));
+    let xmlStr = buildAppRestrictionsXml(paramValues);
+    //system/users/10/res_com.microsoft.office.outlook.xml
+    await writeDeviceUpdateFile(email, deviceid, `/system/users/10/res_${packageName}.xml`, xmlStr, { uid: 1000, gid: 1000, mode: '600' });
 }
 
 
@@ -2571,6 +2589,8 @@ function deleteUserDeviceStorage(email, deviceId, callback) {
             logger.error(`deleteUserDeviceStorage failed: ${err}`);
         } else {
             logger.info(`deleteUserDeviceStorage completed successfully for ${email}:${deviceId}`);
+            // the device keystore is gone: its Entra SSO certificate must not stay valid
+            require('./entraSsoHook.js').notify('onDeviceDeleted', email, deviceId, 'device-wiped');
         }
         callback(err);
     });
@@ -2853,6 +2873,8 @@ module.exports = {
     getDefaultApps,
     mountUserData,
     unMountUserData,
+    buildAppRestrictionsXml,
+    writeDeviceUpdateFile,
     resizeUserData,
     updateAppRestrictions,
     addSettingsToAllDevices,
