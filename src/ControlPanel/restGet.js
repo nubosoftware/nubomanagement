@@ -704,7 +704,9 @@ async function loginWebAdminAsync(req, res, arg1) {
             status: status,
             message: message,
             activationkey: status === Common.STATUS_ADMIN_ACTIVATION_PENDING ? activationkey : undefined,
-            email: entraLogin && status === Common.STATUS_ADMIN_ACTIVATION_PENDING ? entraEmail : undefined
+            // Microsoft path only: the page never typed an email; it needs it to poll api/auth/validate (200) and
+            // for the locked-admin wait / "Resend Unlock Email" (4)
+            email: entraLogin && (status === Common.STATUS_ADMIN_ACTIVATION_PENDING || status === Common.STATUS_PASSWORD_LOCK) ? entraEmail : undefined
         });
         res.end();
     }
