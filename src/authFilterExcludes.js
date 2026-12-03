@@ -31,6 +31,8 @@ var noFilterList = {
     '/api/auth/validate': 1,
     '/api/auth/reset': 1,
     '/api/auth/salt': 1,
+    '/api/auth/config': 1,
+    '/api/auth/entraNonce': 1,
 
 };
 
@@ -274,6 +276,8 @@ var excludeList = {
         '/api/auth/validate': 1,
         '/api/auth/reset': 1,
         '/api/auth/salt': 1,
+        '/api/auth/config': 1,
+        '/api/auth/entraNonce': 1,
     },
     'WEB_ADMIN_TOKEN': {
         '/Notifications/pushNotification': 1
