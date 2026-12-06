@@ -14,6 +14,8 @@
 
 const PACKAGE_RE = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/;
 const MAX_NAME = 255;
+// same rule as the mobile module's buildWebApp: the org name ends up in file paths and build arguments
+const DOMAIN_RE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,253}$/;
 
 function defaultDeps() {
     const Common = require('./common.js');
@@ -32,6 +34,11 @@ function invalid(what) {
 
 function checkName(value, what) {
     if (typeof value !== 'string' || value.length === 0 || value.length > MAX_NAME) throw invalid(what);
+    return value;
+}
+
+function checkDomain(value) {
+    if (typeof value !== 'string' || !DOMAIN_RE.test(value) || value.includes('..')) throw invalid("maindomain");
     return value;
 }
 
@@ -81,6 +88,7 @@ function createApps(injected) {
         if (!mobile || typeof mobile.buildWebApp !== 'function') throw new Error("web apps are not available (no mobile module)");
         if (!opts || typeof opts !== 'object') throw invalid("options");
         const o = opts;
+        checkDomain(o.maindomain);
         const picked = {
             maindomain: o.maindomain, adminEmail: o.adminEmail, appURL: o.appURL, appName: o.appName,
             ssoURL: o.ssoURL, iconPngBase64: o.iconPngBase64, orientation: o.orientation, gradleImage: o.gradleImage,
@@ -111,7 +119,7 @@ function createApps(injected) {
 
     /** Assign an app to groups (group_apps, and the apps of their users). */
     async function assignToGroups({ maindomain, packageName, groups, adDomain } = {}) {
-        checkName(maindomain, "maindomain");
+        checkDomain(maindomain);
         checkPackageName(packageName);
         const g = checkGroups(groups, adDomain);
         await new Promise((resolve, reject) => {
@@ -128,7 +136,7 @@ function createApps(injected) {
 
     /** Unassign an app from groups. */
     async function unassignFromGroups({ maindomain, packageName, groups, adDomain } = {}) {
-        checkName(maindomain, "maindomain");
+        checkDomain(maindomain);
         checkPackageName(packageName);
         const g = checkGroups(groups, adDomain);
         await new Promise((resolve, reject) => {
@@ -148,7 +156,7 @@ function createApps(injected) {
      * the delete refuses an app that is still assigned. Resolves once the app is deleted.
      */
     async function removeApp({ maindomain, packageName, groups, adDomain } = {}) {
-        checkName(maindomain, "maindomain");
+        checkDomain(maindomain);
         checkPackageName(packageName);
         if (groups !== undefined && groups !== null && !Array.isArray(groups)) throw invalid("groups");
         if (groups && groups.length) {
