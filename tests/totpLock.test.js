@@ -1,0 +1,179 @@
+"use strict";
+
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const totp = require('totp-generator');
+
+const secret = 'JBSWY3DPEHPK3PXP';
+const now = Date.UTC(2026, 0, 1);
+const statuses = {
+    STATUS_ERROR: 0,
+    STATUS_OK: 1,
+    STATUS_PASSWORD_LOCK: 4,
+    STATUS_EXPIRED_LOGIN_TOKEN: 2,
+    STATUS_OTP_MAX_TRIES: 30,
+    STATUS_PASSWORD_NOT_MATCH: 32,
+    SECOND_AUTH_METHOD_OTP: 2
+};
+
+function setup(t) {
+    t.mock.timers.enable({ apis: ['Date'], now });
+    const code = totp(secret);
+    const wrongCode = code === '000000' ? '000001' : '000000';
+    let pending = Promise.resolve();
+    let attempts = 0;
+    let notifications = 0;
+    const authenticated = [];
+    const deleted = [];
+    const logger = { info() {}, error() {}, user() {}, device() {} };
+    const activations = new Map([['a', secret], ['b', secret], ['new', '']]);
+    const common = {
+        ...statuses,
+        otpMaxTries: 2,
+        otpLockDevice: false,
+        getLogger: () => logger,
+        isEnterpriseEdition: () => false,
+        sequelize: {
+            transaction(run) {
+                const transaction = { LOCK: { UPDATE: 'UPDATE' } };
+                const result = pending.then(() => run(transaction));
+                pending = result.catch(() => {});
+                return result;
+            }
+        },
+        db: {
+            User: {
+                async findOne() {
+                    return {
+                        totpattempts: attempts,
+                        async update(values) { attempts = values.totpattempts; }
+                    };
+                },
+                async update(values) { attempts = values.totpattempts; }
+            },
+            Orgs: { async findOne() { return { deviceapprovaltype: 1 }; } },
+            Activation: {
+                async findOne({ where }) {
+                    const token = activations.get(where.activationkey);
+                    if (token === undefined) return null;
+                    return {
+                        otp_token: token,
+                        async update(values) { activations.set(where.activationkey, values.otp_token); }
+                    };
+                },
+                findAll({ where }) {
+                    const token = activations.get(where.activationkey);
+                    return { complete: callback => callback(null, [{ otp_token: token }]) };
+                }
+            }
+        },
+        redisClient: {
+            exists(_key, callback) { callback(null, true); },
+            del(key, callback) {
+                deleted.push(key);
+                callback(null);
+            }
+        }
+    };
+
+    function Login(token, callback) {
+        const device = token.split(':')[0];
+        this.loginParams = {
+            secondauthmethod: common.SECOND_AUTH_METHOD_OTP,
+            otptype: device === 'sms' ? '1' : '0',
+            otpNuboCode: '654321'
+        };
+        this.getEmail = () => 'totp@example.test';
+        this.getMainDomain = () => 'example.test';
+        this.getActivationKey = () => device;
+        this.getDeviceID = () => device;
+        this.setValidSecondAuth = () => {};
+        this.checkValidLogin = () => true;
+        this.setValidLogin = () => authenticated.push(token);
+        this.increaseOtpCounter = () => {};
+        this.getOtpCounter = () => 2;
+        this.save = done => done(null);
+        callback(null, this);
+    }
+
+    t.mock.module('../src/common.js', { defaultExport: common });
+    t.mock.module('../src/login.js', { defaultExport: Login });
+    t.mock.module('../src/ThreadedLogger.js', { defaultExport: function () { return logger; } });
+    t.mock.module('../src/SmsNotification.js', { defaultExport: {} });
+    t.mock.module('../src/locale.js', { defaultExport: {} });
+    t.mock.module('../src/commonUtils.js', { defaultExport: {} });
+    t.mock.module('../src/eventLog.js', { defaultExport: {} });
+    t.mock.module('../src/checkPasscode.js', {
+        defaultExport: {
+            async findUserSendLockNotification() {
+                notifications++;
+                return 1;
+            }
+        }
+    });
+    for (const module of ['otp.js', 'otpNubo.js', 'loginAttempts.js', 'totpLock.js']) {
+        try {
+            delete require.cache[require.resolve('../src/' + module)];
+        } catch (err) {
+            if (err.code !== 'MODULE_NOT_FOUND') throw err;
+        }
+    }
+    const { checkOtpAuth } = require('../src/otp.js');
+
+    return {
+        code,
+        wrongCode,
+        check(token, OTPCode) {
+            return new Promise(resolve => {
+                checkOtpAuth({
+                    params: { loginToken: token, OTPCode },
+                    connection: {}
+                }, { send: resolve });
+            });
+        },
+        get attempts() { return attempts; },
+        get notifications() { return notifications; },
+        authenticated,
+        deleted
+    };
+}
+
+test('the fifth consecutive wrong TOTP locks the account across devices and login tokens', async t => {
+    const ctx = setup(t);
+    for (const token of ['a:1', 'b:1', 'a:2', 'b:2']) {
+        assert.equal((await ctx.check(token, ctx.wrongCode)).status, statuses.STATUS_PASSWORD_NOT_MATCH);
+    }
+    const locked = await ctx.check('a:3', ctx.wrongCode);
+    assert.equal(locked.status, statuses.STATUS_PASSWORD_LOCK);
+    assert.equal(locked.deviceapprovaltype, 1);
+    assert.equal((await ctx.check('b:3', ctx.code)).status, statuses.STATUS_PASSWORD_LOCK);
+    assert.deepEqual(ctx.authenticated, []);
+    assert.deepEqual(ctx.deleted, ['login_a:3', 'login_b:3']);
+    assert.equal(ctx.notifications, 1);
+    assert.equal(ctx.attempts, 5);
+});
+
+test('a valid TOTP resets failures while enrolling an authenticator leaves them counted', async t => {
+    const ctx = setup(t);
+    for (let attempt = 0; attempt < 4; attempt++) await ctx.check('a:1', ctx.wrongCode);
+    assert.equal((await ctx.check('new:1', secret)).status, statuses.STATUS_OK);
+    assert.equal(ctx.attempts, 4);
+    assert.equal((await ctx.check('b:1', ctx.code)).status, statuses.STATUS_OK);
+    assert.equal(ctx.attempts, 0);
+    assert.equal((await ctx.check('a:2', ctx.wrongCode)).status, statuses.STATUS_PASSWORD_NOT_MATCH);
+    assert.equal(ctx.attempts, 1);
+});
+
+test('simultaneous attempts reach one lock and send one notification', async t => {
+    const ctx = setup(t);
+    const replies = await Promise.all(Array.from({ length: 6 }, (_, i) => ctx.check('a:' + i, ctx.wrongCode)));
+    assert.deepEqual(replies.map(reply => reply.status), [32, 32, 32, 32, 4, 4]);
+    assert.equal(ctx.attempts, 5);
+    assert.equal(ctx.notifications, 1);
+});
+
+test('SMS keeps its existing retry status and does not count as a TOTP failure', async t => {
+    const ctx = setup(t);
+    assert.equal((await ctx.check('sms:1', ctx.wrongCode)).status, statuses.STATUS_OTP_MAX_TRIES);
+    assert.equal(ctx.attempts, 0);
+});

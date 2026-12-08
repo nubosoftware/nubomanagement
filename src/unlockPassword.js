@@ -3,6 +3,7 @@ var checkPasscode = require('./checkPasscode.js');
 var logger = Common.getLogger(__filename);
 var eventLog = require('./eventLog.js');
 var EV_CONST = eventLog.EV_CONST;
+const totpLock = require('./totpLock.js');
 
 function resendUnlockPasswordLink(req, res, next) {
     var activationKey = req.params.activationKey;
@@ -103,14 +104,12 @@ function unlockPassword(req, res, next) {
         if (loginEmailToken === loginemailtoken) {
             // update login attempts to 0
 
-            Common.db.UserDevices.update({
-                loginattempts : '0'
-            }, {
-                where : {
-                    email : email,
-                    imei : deviceID,
-                    maindomain: mainDomain
-                }
+            Common.sequelize.transaction(async transaction => {
+                await totpLock.clearLock(email, mainDomain, transaction);
+                await Common.db.UserDevices.update({ loginattempts: 0 }, {
+                    where: { email, imei: deviceID, maindomain: mainDomain },
+                    transaction
+                });
             }).then(function() {
                 var msg = "password of user " + email + " is successfully unlocked";
                 

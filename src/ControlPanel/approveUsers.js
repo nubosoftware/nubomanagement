@@ -2,6 +2,7 @@
 
 var async = require('async');
 var Common = require('../common.js');
+const totpLock = require('../totpLock.js');
 var ActivationLink = require('../activationLink.js');
 var logger = Common.getLogger(__filename);
 var eventLog = require('./../eventLog.js');
@@ -247,15 +248,21 @@ function resetPasscodeUser(email, deviceID, mainDomain, approve, callback) {
     });
 }
 
-function unlockUser(email, deviceID, mainDomain, callback) {
-    Common.db.UserDevices.update({
-        loginattempts : '0'
-    }, {
-        where : {
-            email : email,
-            imei : deviceID,
-            maindomain: mainDomain
+function unlockUser(email, deviceID, mainDomain, unlockAccount, callback) {
+    Common.sequelize.transaction(async transaction => {
+        if (unlockAccount) {
+            await totpLock.clearLock(email, mainDomain, transaction);
         }
+        await Common.db.UserDevices.update({
+            loginattempts : '0'
+        }, {
+            transaction,
+            where : {
+                email : email,
+                imei : deviceID,
+                maindomain: mainDomain
+            }
+        });
     }).then(function() {
         callback(null);
         //logger.info("ApproveUsers unlockPassword");
@@ -311,7 +318,7 @@ function ApproveUsers(req, res, domain, admin) {
     async.series([
     function(callback) {
         if (isNeedToUnlock) {
-            unlockUser(email, deviceId, domain, function(err) {
+            unlockUser(email, deviceId, domain, approveType === 'unlock passcode', function(err) {
                 if (!err) {
                     logger.log('info',`Approve ${approveType}. user: ${email}, device: ${deviceId}`,{
                         mtype: "important",

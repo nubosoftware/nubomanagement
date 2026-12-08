@@ -965,4 +965,5 @@ PRIMARY KEY (maindomain)
 , "1.5.0.5.113": "CREATE TABLE IF NOT EXISTS entra_sso_configs (maindomain varchar(255) NOT NULL, enabled int DEFAULT 0, source varchar(32) DEFAULT 'nubo-ca', cakey text, cacert text, crlnumber int DEFAULT 0, crl blob, updatedat datetime, PRIMARY KEY (maindomain)) ROW_FORMAT=DYNAMIC;"
 , "1.5.0.5.114": "CREATE TABLE IF NOT EXISTS entra_sso_certs (serial varchar(40) NOT NULL, maindomain varchar(255), email varchar(255), deviceid varchar(255), entra_oid varchar(64), notbefore datetime, notafter datetime, revokedat datetime NULL, reason varchar(64) NULL, removaldone int DEFAULT 0, PRIMARY KEY (serial), INDEX entra_sso_certs_user (maindomain, email, deviceid)) ROW_FORMAT=DYNAMIC;"
 , "1.5.0.5.115": "ALTER TABLE entra_signin_configs ADD COLUMN adminenabled int NOT NULL DEFAULT 0;"
+, "1.5.0.5.116": "ALTER TABLE users ADD COLUMN totpattempts int NOT NULL DEFAULT 0;"
 }

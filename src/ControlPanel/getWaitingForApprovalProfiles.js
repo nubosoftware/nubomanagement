@@ -8,6 +8,7 @@ var Common = require('../common.js');
 var logger = Common.getLogger(__filename);
 const { QueryTypes } = require('sequelize');
 const { getAdminSecurityConfig } = require('../setPasscode.js');
+const totpLock = require('../totpLock.js');
 
 // first call goes to here
 async function getWaitingForApprovalProfiles(req, res, domain) {
@@ -43,7 +44,7 @@ async function getWaitingApprovalProfilesFromDB(res, domain) {
 
         var query = 'select a1.email, a1.firstname, a1.lastname, a1.deviceid, a1.resetpasscode, a1.devicetype, a1.status,'
             + ' u2.loginattempts, a1.devicename,'
-            + ' u3.firstname ufirst, u3.lastname ulast'
+            + ' u3.firstname ufirst, u3.lastname ulast, u3.totpattempts'
             + ' FROM activations as a1'
             + ' LEFT JOIN user_devices as u2'
             + ' ON a1.email=u2.email AND'
@@ -54,7 +55,7 @@ async function getWaitingApprovalProfilesFromDB(res, domain) {
         var queryWhereClause = ' WHERE '
             + ' a1.maindomain= :domain'
             + ' AND ((a1.status=0 AND expirationdate >= :expirationDateInit)'
-            + ' OR (a1.status=1 AND u2.loginattempts>=:maxLoginAttempts AND u2.active=1)' // end user locked
+            + ' OR (a1.status=1 AND u2.active=1 AND (u2.loginattempts>=:maxLoginAttempts OR u3.totpattempts>=:maxTotpAttempts))' // end user locked
             + ' OR (a1.status=201 AND u2.loginattempts>=:maxLoginAttemptsAdmin AND u2.active=1)' // admin locked
             + ' OR (a1.status=200 AND expirationdate >= :expirationDateInit)'
             + ' OR (a1.status=202 AND expirationdate >= :expirationDateInit)'
@@ -69,7 +70,7 @@ async function getWaitingApprovalProfilesFromDB(res, domain) {
         // load the org security config
         const adminSecurityConfig = await getAdminSecurityConfig(domain);
         const maxLoginAttemptsAdmin = adminSecurityConfig.maxLoginAttempts || 99999;
-        var queryParams = {domain:domain, expirationDateInit:expirationDateInit, maxLoginAttempts:maxLoginAttempts, maxLoginAttemptsAdmin:maxLoginAttemptsAdmin};
+        var queryParams = {domain:domain, expirationDateInit:expirationDateInit, maxLoginAttempts:maxLoginAttempts, maxLoginAttemptsAdmin:maxLoginAttemptsAdmin, maxTotpAttempts:totpLock.maxAttempts};
 
     
         const results = await Common.sequelize.query(query + queryWhereClause, { replacements: queryParams, type: QueryTypes.SELECT});
@@ -105,7 +106,7 @@ async function getWaitingApprovalProfilesFromDB(res, domain) {
                     } else {
                         type = 'reset passcode' // Need to Reset Passcode
                     }
-                } else if (status == 1 && loginattempts >= maxLoginAttempts) {
+                } else if (status == 1 && (loginattempts >= maxLoginAttempts || row.totpattempts >= totpLock.maxAttempts)) {
                     type = 'unlock passcode' // Need to unlock
                 } else if (status == 201 && loginattempts >= maxLoginAttemptsAdmin) {
                     type = 'unlock admin' // Need to unlock

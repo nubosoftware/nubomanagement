@@ -97,6 +97,7 @@ function initSequelize(dbname, user, password, host, port, options, callback,upg
         addomain: Sequelize.STRING,
         orgemail: Sequelize.STRING,
         loginemailtoken: Sequelize.STRING,
+        totpattempts: Sequelize.INTEGER,
         lastupdate: Sequelize.DATE,
         orgkey: Sequelize.STRING,
         orgpassword: Sequelize.STRING,

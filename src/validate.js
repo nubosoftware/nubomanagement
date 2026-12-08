@@ -11,6 +11,7 @@ var CommonUtils = require("./commonUtils.js");
 var eventLog = require('./eventLog.js');
 var EV_CONST = eventLog.EV_CONST;
 var jwt = require('jsonwebtoken');
+const totpLock = require('./totpLock.js');
 
 Validate = {
     func: validate,
@@ -808,11 +809,12 @@ function validateActivation(activationKey, deviceID, userdata, activationdata, u
                     if(Common.hasOwnProperty("maxLoginAttempts")){
                         maxLoginAttempts = Common.maxLoginAttempts;
                     }
-                    if (!Common.withService && maxLoginAttempts > 0 && loginattempts  >= maxLoginAttempts) {
+                    const totpLocked = userData.user.totpattempts >= totpLock.maxAttempts;
+                    if (totpLocked || (!Common.withService && maxLoginAttempts > 0 && loginattempts >= maxLoginAttempts)) {
                         response = {
                             status: Common.STATUS_PASSWORD_LOCK,
-                            deviceapprovaltype: activationData.deviceapprovaltype,
-                            message: "User passcode has been locked. Unlock email was sent. Please contact administrator."
+                            deviceapprovaltype: totpLocked ? userData.org.deviceapprovaltype : activationData.deviceapprovaltype,
+                            message: totpLocked ? totpLock.message : "User passcode has been locked. Unlock email was sent. Please contact administrator."
                         }
                         logger.info('validateActivation: user passcode has been locked. Unlock email was sent. Please contact administrator.');
                         callback(finish);
