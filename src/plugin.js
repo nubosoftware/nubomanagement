@@ -532,6 +532,7 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                 FrontEndService: require('./frontEndService'),
                 StartSession: require('./StartSession'),
                 Service: require("./service.js"),
+                Apps: require('./pluginApps.js'),
                 redis: {
                     sendCommand: async (command, ...params) => {
                         if (!Common.redisClient[command]) {
