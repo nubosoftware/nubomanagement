@@ -5,6 +5,7 @@
  */
 
 var Common = require('../common.js');
+const totpLock = require('../totpLock.js');
 var logger = Common.getLogger(__filename);
 var sessionModule = require('../session.js');
 var Session = sessionModule.Session;
@@ -81,14 +82,7 @@ function resetLoginAttemptsToUserInDB(res, email, domain, callback) {
 
 	email = email.toLowerCase();
 
-    Common.db.User.update({
-        loginattempts : 0
-    }, {
-        where : {
-            email : email,
-            orgdomain : domain
-        }
-    }).then(function() {
+    totpLock.clearLock(email, domain).then(function() {
         // Log account unlock event with unlock method
         const unlockInfo = `Account unlocked by admin, unlock method: admin_reset`;
         eventLog.createEvent(EV_CONST.EV_ACCOUNT_UNLOCKED, email, domain, unlockInfo, EV_CONST.INFO);

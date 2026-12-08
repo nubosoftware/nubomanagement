@@ -13,6 +13,7 @@ var smsNotification = require('./SmsNotification.js');
 let locale = require('./locale.js').locale;
 const totp = require("totp-generator");
 const commonUtils = require('./commonUtils.js');
+const totpLock = require('./totpLock.js');
 
 
 function sendUserOtpCode(login, logger, callback) {
@@ -131,105 +132,89 @@ function checkUserOtpCode(login, SMSCode, logger, callback) {
     }
 }
 
-function checkUserOtpCodeTOTP(login, SMSCode, logger, callback){
-    logger.info("checkUserOtpCodeTOTP..");
-    var finish = "__finish";
-    var email = login.getEmail();
-    var deviceID = login.getDeviceID();
-
-    var message;
-    var status;
-    let addToken = false;
-    async.series([
-        function(callback) {
-            Common.db.Activation.findAll({
-                attributes: ['otp_token'],
-                where: {
-                    activationkey: login.getActivationKey(),
-                    maindomain: login.getMainDomain(),
-                    email: login.getEmail()
-                },
-            }).complete(function(err, results) {
-                if (!!err) {
-                    return callback(err);
-                }
-
-                if (!results || results == "") {
-                    status = Common.STATUS_ERROR;
-                    message = "Cannot find activation";
-                    return callback(finish);
-                }
-
-                if (results[0].otp_token == "") {
-                    logger.info(`Adding new otp token ${SMSCode}`,{mtype: "important"});
-                    try {
-                        totp(SMSCode);
-                    } catch (err) {
-                        message = `Invalid new OTP token. Error: ${err}`;
-                        status = Common.STATUS_ERROR;
-                        callback(finish);
-                        return;
-                    }
-                    addToken = true;
-                    callback(null);
-                } else {
-                    let calculatedCode;
-                    try {
-                        calculatedCode = totp(results[0].otp_token);
-                    } catch (err) {
-                        message = `Invalid OTP token. Error: ${err}`;
-                        status = Common.STATUS_ERROR;
-                        callback(finish);
-                        return;
-                    }
-                    if (calculatedCode != SMSCode) {
-                        logger.info(`OTP tokens do not match. calculated code: ${calculatedCode}, client code: ${SMSCode}`);
-                        message = "OTP token does not match";
-                        status = Common.STATUS_PASSWORD_NOT_MATCH;
-                        callback(finish);
-                        return;
-                    }
-                    callback(null);
-                }
-
-            });
-        },
-        function(callback) {
-            if (!addToken) {
-                callback(null);
-                return;
-            }
-            Common.db.Activation.update({
-                otp_token : SMSCode
-            }, {
-                where: {
-                    activationkey: login.getActivationKey(),
-                    maindomain: login.getMainDomain(),
-                    email: login.getEmail()
-                },
-            }).then(function() {
-                logger.info("Updated otp token to db");
-                callback(null);
-            }).catch(function(err) {
-                callback(err);
-            });
-        },
-        function(callback) {
-            login.setValidSecondAuth(true);
-            if (login.checkValidLogin()) {
-                logger.info("Valid login!");
-                login.setValidLogin(true);
-            }
-            login.save(callback);
+async function verifyTotp(login, code, logger) {
+    const email = login.getEmail();
+    const orgdomain = login.getMainDomain();
+    const result = await Common.sequelize.transaction(async transaction => {
+        // All devices for this user share one sequence of attempts.
+        const user = await Common.db.User.findOne({
+            attributes: ['email', 'totpattempts', 'totplocked'],
+            where: { email, orgdomain },
+            transaction,
+            lock: transaction.LOCK.UPDATE
+        });
+        if (!user) {
+            throw new Error("Cannot find TOTP user");
         }
-    ], function(err) {
-        if (err && err !== finish) {
-            logger.error("checkUserOtpCode: " + err);
-            return callback(err);
+        if (user.totplocked) {
+            return { status: Common.STATUS_PASSWORD_LOCK, message: totpLock.message };
         }
 
-        callback(null, message, status);
+        const activation = await Common.db.Activation.findOne({
+            attributes: ['activationkey', 'otp_token'],
+            where: { email, maindomain: orgdomain, activationkey: login.getActivationKey() },
+            transaction,
+            lock: transaction.LOCK.UPDATE
+        });
+        if (!activation) {
+            return { status: Common.STATUS_ERROR, message: "Cannot find activation" };
+        }
+
+        if (activation.otp_token === "") {
+            try {
+                totp(code);
+            } catch (err) {
+                return { status: Common.STATUS_ERROR, message: "Invalid new OTP token" };
+            }
+            await activation.update({ otp_token: code }, { transaction });
+            return {};
+        }
+
+        let expected;
+        try {
+            expected = totp(activation.otp_token);
+        } catch (err) {
+            logger.error("Invalid stored OTP token");
+            return { status: Common.STATUS_ERROR, message: "Invalid OTP token" };
+        }
+
+        if (expected !== code) {
+            const attempts = user.totpattempts + 1;
+            const locked = attempts >= totpLock.getMaxFailures();
+            await user.update({ totpattempts: attempts, totplocked: locked }, { transaction });
+            if (locked) {
+                return {
+                    status: Common.STATUS_PASSWORD_LOCK,
+                    message: totpLock.message,
+                    newlyLocked: true
+                };
+            }
+            return { status: Common.STATUS_PASSWORD_NOT_MATCH, message: "OTP token does not match" };
+        }
+
+        if (user.totpattempts > 0) {
+            await user.update({ totpattempts: 0 }, { transaction });
+        }
+        return {};
     });
+
+    if (!result.message) {
+        login.setValidSecondAuth(true);
+        if (login.checkValidLogin()) {
+            login.setValidLogin(true);
+        }
+        await new Promise((resolve, reject) => {
+            login.save(err => err ? reject(err) : resolve());
+        });
+    }
+    return result;
+}
+
+function checkUserOtpCodeTOTP(login, code, logger, callback) {
+    verifyTotp(login, code, logger).then(
+        ({ message, status, newlyLocked }) => callback(null, message, status, newlyLocked),
+        err => callback(err)
+    );
 }
 
 function checkUserOtpCodeSMS(login, SMSCode, logger, callback) {

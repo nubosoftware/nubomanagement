@@ -20,7 +20,6 @@ async function checkOtpAuth(req, res) {
     const logger = new ThreadedLogger(Common.getLogger(__filename));
     const loginToken = req.params.loginToken;
     const OTPCode = req.params.OTPCode;
-    const ip = req.connection.remoteAddress;
 
     const response = {
         status: Common.STATUS_ERROR,
@@ -45,11 +44,14 @@ async function checkOtpAuth(req, res) {
         logger.device(login.getDeviceID());
 
         let isValidOtp = true;
+        let newlyLocked = false;
         // Check OTP code
         const otpProvider = getOTPProvider();
+        const nativeTotp = otpProvider === otpNubo && login.loginParams.otptype != 1;
         await new Promise((resolve, reject) => {
-            otpProvider.checkUserOtpCode(login, OTPCode, logger, (err, message, status) => {
-                if (err) reject(err);
+            otpProvider.checkUserOtpCode(login, OTPCode, logger, (err, message, status, lockedNow) => {
+                if (err) return reject(err);
+                newlyLocked = nativeTotp && lockedNow;
                 if (message) {
                     response.message = message;
                     response.status = status;
@@ -64,7 +66,29 @@ async function checkOtpAuth(req, res) {
         });
 
         // Handle login attempts
-        if (Common.otpLockDevice === true) {
+        if (nativeTotp && response.status === Common.STATUS_PASSWORD_LOCK) {
+            // Keep the lock response even if token cleanup or notification fails.
+            await new Promise((resolve, reject) => {
+                Common.redisClient.del('login_' + loginToken, err => err ? reject(err) : resolve());
+            }).catch(err => logger.error("Could not delete locked TOTP login: " + err));
+
+            if (newlyLocked) {
+                try {
+                    response.deviceapprovaltype = await checkPasscode.findUserSendLockNotification(
+                        login.getEmail(), login.getDeviceID(), login.getActivationKey(), req
+                    );
+                } catch (err) {
+                    logger.error("Could not send TOTP lock notification: " + err);
+                }
+            }
+            if (response.deviceapprovaltype == null) {
+                const org = await Common.db.Orgs.findOne({
+                    attributes: ['deviceapprovaltype'],
+                    where: { maindomain: login.getMainDomain() }
+                });
+                response.deviceapprovaltype = org?.deviceapprovaltype ?? 0;
+            }
+        } else if (!nativeTotp && Common.otpLockDevice === true) {
             if (!isValidOtp) {
                 // Increment attempts on failure
                 const result = await LoginAttempts.checkAndUpdateAttempts(

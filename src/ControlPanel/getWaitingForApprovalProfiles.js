@@ -43,7 +43,7 @@ async function getWaitingApprovalProfilesFromDB(res, domain) {
 
         var query = 'select a1.email, a1.firstname, a1.lastname, a1.deviceid, a1.resetpasscode, a1.devicetype, a1.status,'
             + ' u2.loginattempts, a1.devicename,'
-            + ' u3.firstname ufirst, u3.lastname ulast'
+            + ' u3.firstname ufirst, u3.lastname ulast, u3.totplocked'
             + ' FROM activations as a1'
             + ' LEFT JOIN user_devices as u2'
             + ' ON a1.email=u2.email AND'
@@ -54,7 +54,7 @@ async function getWaitingApprovalProfilesFromDB(res, domain) {
         var queryWhereClause = ' WHERE '
             + ' a1.maindomain= :domain'
             + ' AND ((a1.status=0 AND expirationdate >= :expirationDateInit)'
-            + ' OR (a1.status=1 AND u2.loginattempts>=:maxLoginAttempts AND u2.active=1)' // end user locked
+            + ' OR (a1.status=1 AND u2.active=1 AND (u2.loginattempts>=:maxLoginAttempts OR u3.totplocked=1))' // end user locked
             + ' OR (a1.status=201 AND u2.loginattempts>=:maxLoginAttemptsAdmin AND u2.active=1)' // admin locked
             + ' OR (a1.status=200 AND expirationdate >= :expirationDateInit)'
             + ' OR (a1.status=202 AND expirationdate >= :expirationDateInit)'
@@ -105,7 +105,7 @@ async function getWaitingApprovalProfilesFromDB(res, domain) {
                     } else {
                         type = 'reset passcode' // Need to Reset Passcode
                     }
-                } else if (status == 1 && loginattempts >= maxLoginAttempts) {
+                } else if (status == 1 && (loginattempts >= maxLoginAttempts || row.totplocked)) {
                     type = 'unlock passcode' // Need to unlock
                 } else if (status == 201 && loginattempts >= maxLoginAttemptsAdmin) {
                     type = 'unlock admin' // Need to unlock

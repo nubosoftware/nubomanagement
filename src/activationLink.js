@@ -12,6 +12,7 @@ const { Op, QueryTypes } = require('sequelize');
 const qs = require('qs');
 var eventLog = require('./eventLog.js');
 var EV_CONST = eventLog.EV_CONST;
+const totpLock = require('./totpLock.js');
 var status;
 var msg;
 
@@ -98,7 +99,7 @@ function activationLink(req, res, next) {
     async.series([
         (cb) => {
             Common.db.Activation.findAll({
-                attributes: ['deviceid', 'activationkey', 'status', 'pushregid', 'voipregid', 'email', 'firstname', 'lastname', 'jobtitle', 'devicetype', 'phone_number', 'imsi', 'devicename','resetpasscode_wipe'],
+                attributes: ['deviceid', 'activationkey', 'status', 'pushregid', 'voipregid', 'email', 'firstname', 'lastname', 'jobtitle', 'devicetype', 'phone_number', 'imsi', 'devicename','resetpasscode_wipe', 'maindomain'],
                 where: activationWhere,
             }).then(function (results) {
                 if (!results || results == "") {
@@ -297,28 +298,26 @@ function activationLink(req, res, next) {
                             return;
                         });
             } else if (row.status == Common.STATUS_OK) {
-                // already activated
-                // unlock pasword
-                status = 0;
-                maindomain = email.substr(email.indexOf('@') + 1);
-                Common.db.UserDevices.update({
-                    loginattempts : '0'
-                }, {
-                    where : {
-                        email : email,
-                        imei : row.deviceid
-                    }
+                // An approved unlock clears account TOTP failures and this device's passcode failures.
+                maindomain = row.maindomain || email.substring(email.indexOf('@') + 1);
+                Common.sequelize.transaction(async transaction => {
+                    await totpLock.clearLock(email, maindomain, transaction);
+                    await Common.db.UserDevices.update({ loginattempts: 0 }, {
+                        where: { email, imei: row.deviceid },
+                        transaction
+                    });
                 }).then(function () {
-                    logger.info("UserDevices.update success");
-
-                    // Log account unlock event with unlock method
+                    status = 0;
+                    msg = "Password unlocked!";
                     const unlockInfo = `Account unlocked via activation link, device: ${row.deviceid}, unlock method: activation_link`;
-                    return eventLog.createEvent(EV_CONST.EV_ACCOUNT_UNLOCKED, email, maindomain, unlockInfo, EV_CONST.INFO);
+                    eventLog.createEvent(EV_CONST.EV_ACCOUNT_UNLOCKED, email, maindomain, unlockInfo, EV_CONST.INFO);
+                    cb(msg);
                 }).catch(function (err) {
-                    logger.error("UserDevices.update or reportEvent error: "+err);
+                    status = Common.STATUS_ERROR;
+                    msg = "Internal error";
+                    logger.error("Could not unlock account: " + err);
+                    cb(err);
                 });
-                msg = "Password unlocked!";
-                cb(msg);
             } else {
                 status = 1;
                 // invalid parameter
