@@ -8,6 +8,7 @@
     "nfsserver": "user@127.0.0.1",
     "nfshomefolder": "/srv/nfs/homes/",   
     "sessionTimeout": 600,
+    "totpMaxFailures": 5,
     "sshPrivateKey": ".ssh/id_rsa",
     "adminName": "Admin",
     "platformType": "static",

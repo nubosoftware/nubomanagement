@@ -16,12 +16,13 @@ const statuses = {
     SECOND_AUTH_METHOD_OTP: 2
 };
 
-function setup(t) {
+function setup(t, totpMaxFailures) {
     t.mock.timers.enable({ apis: ['Date'], now });
     const code = totp(secret);
     const wrongCode = code === '000000' ? '000001' : '000000';
     let pending = Promise.resolve();
     let attempts = 0;
+    let locked = 0;
     let notifications = 0;
     const authenticated = [];
     const deleted = [];
@@ -30,6 +31,7 @@ function setup(t) {
     const common = {
         ...statuses,
         otpMaxTries: 2,
+        totpMaxFailures,
         otpLockDevice: false,
         getLogger: () => logger,
         isEnterpriseEdition: () => false,
@@ -46,7 +48,11 @@ function setup(t) {
                 async findOne() {
                     return {
                         totpattempts: attempts,
-                        async update(values) { attempts = values.totpattempts; }
+                        totplocked: locked,
+                        async update(values) {
+                            if (values.totpattempts !== undefined) attempts = values.totpattempts;
+                            if (values.totplocked !== undefined) locked = values.totplocked;
+                        }
                     };
                 },
                 async update(values) { attempts = values.totpattempts; }
@@ -132,6 +138,7 @@ function setup(t) {
             });
         },
         get attempts() { return attempts; },
+        set limit(value) { common.totpMaxFailures = value; },
         get notifications() { return notifications; },
         authenticated,
         deleted
@@ -176,4 +183,35 @@ test('SMS keeps its existing retry status and does not count as a TOTP failure',
     const ctx = setup(t);
     assert.equal((await ctx.check('sms:1', ctx.wrongCode)).status, statuses.STATUS_OTP_MAX_TRIES);
     assert.equal(ctx.attempts, 0);
+});
+
+test('the configured TOTP failure limit determines when the account locks', async t => {
+    const ctx = setup(t, 3);
+    assert.equal((await ctx.check('a:1', ctx.wrongCode)).status, statuses.STATUS_PASSWORD_NOT_MATCH);
+    assert.equal((await ctx.check('b:1', ctx.wrongCode)).status, statuses.STATUS_PASSWORD_NOT_MATCH);
+    assert.equal((await ctx.check('a:2', ctx.wrongCode)).status, statuses.STATUS_PASSWORD_LOCK);
+    assert.equal(ctx.attempts, 3);
+});
+
+test('raising the failure limit does not unlock an existing lock', async t => {
+    const ctx = setup(t);
+    for (let attempt = 0; attempt < 5; attempt++) await ctx.check('a:1', ctx.wrongCode);
+    ctx.limit = 7;
+    assert.equal((await ctx.check('b:1', ctx.code)).status, statuses.STATUS_PASSWORD_LOCK);
+    assert.equal(ctx.attempts, 5);
+});
+
+test('lowering the failure limit applies to the next failed check', async t => {
+    const ctx = setup(t, 9);
+    for (let attempt = 0; attempt < 2; attempt++) await ctx.check('a:1', ctx.wrongCode);
+    ctx.limit = 1;
+    assert.equal((await ctx.check('a:2', ctx.wrongCode)).status, statuses.STATUS_PASSWORD_LOCK);
+});
+
+test('invalid TOTP failure limits fall back to five', async t => {
+    const ctx = setup(t, 0);
+    for (let attempt = 0; attempt < 4; attempt++) {
+        assert.equal((await ctx.check('a:1', ctx.wrongCode)).status, statuses.STATUS_PASSWORD_NOT_MATCH);
+    }
+    assert.equal((await ctx.check('a:2', ctx.wrongCode)).status, statuses.STATUS_PASSWORD_LOCK);
 });

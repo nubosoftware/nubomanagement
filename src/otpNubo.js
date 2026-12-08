@@ -138,7 +138,7 @@ async function verifyTotp(login, code, logger) {
     const result = await Common.sequelize.transaction(async transaction => {
         // All devices for this user share one sequence of attempts.
         const user = await Common.db.User.findOne({
-            attributes: ['email', 'totpattempts'],
+            attributes: ['email', 'totpattempts', 'totplocked'],
             where: { email, orgdomain },
             transaction,
             lock: transaction.LOCK.UPDATE
@@ -146,7 +146,7 @@ async function verifyTotp(login, code, logger) {
         if (!user) {
             throw new Error("Cannot find TOTP user");
         }
-        if (user.totpattempts >= totpLock.maxAttempts) {
+        if (user.totplocked) {
             return { status: Common.STATUS_PASSWORD_LOCK, message: totpLock.message };
         }
 
@@ -180,8 +180,9 @@ async function verifyTotp(login, code, logger) {
 
         if (expected !== code) {
             const attempts = user.totpattempts + 1;
-            await user.update({ totpattempts: attempts }, { transaction });
-            if (attempts === totpLock.maxAttempts) {
+            const locked = attempts >= totpLock.getMaxFailures();
+            await user.update({ totpattempts: attempts, totplocked: locked }, { transaction });
+            if (locked) {
                 return {
                     status: Common.STATUS_PASSWORD_LOCK,
                     message: totpLock.message,

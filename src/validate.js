@@ -809,7 +809,7 @@ function validateActivation(activationKey, deviceID, userdata, activationdata, u
                     if(Common.hasOwnProperty("maxLoginAttempts")){
                         maxLoginAttempts = Common.maxLoginAttempts;
                     }
-                    const totpLocked = userData.user.totpattempts >= totpLock.maxAttempts;
+                    const totpLocked = userData.user.totplocked;
                     if (totpLocked || (!Common.withService && maxLoginAttempts > 0 && loginattempts >= maxLoginAttempts)) {
                         response = {
                             status: Common.STATUS_PASSWORD_LOCK,
