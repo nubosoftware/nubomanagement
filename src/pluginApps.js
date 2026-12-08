@@ -80,7 +80,10 @@ function createApps(injected) {
     /**
      * Build a web app in an org (the URL-launcher pipeline: APK build, then the org image rebuild).
      * @param {{maindomain: string, adminEmail: string, appURL: string, appName: string, ssoURL?: string,
-     *          iconPngBase64?: string, orientation?: string, gradleImage?: string}} opts
+     *          iconPngBase64?: string, orientation?: string, gradleImage?: string, buildFlavor?: string}} opts
+     *        gradleImage = the URL-launcher image and buildFlavor = the gradle product flavor
+     *        (/^[A-Z][A-Za-z0-9]{0,31}$/, built as assemble<Flavor>Release) for this build only; each defaults to
+     *        the URLLauncher setting. The mobile module validates both.
      * @returns {Promise<{packageName: string, jobId: string}>} once the build is accepted, not finished
      */
     async function registerWebApp(opts) {
@@ -92,6 +95,7 @@ function createApps(injected) {
         const picked = {
             maindomain: o.maindomain, adminEmail: o.adminEmail, appURL: o.appURL, appName: o.appName,
             ssoURL: o.ssoURL, iconPngBase64: o.iconPngBase64, orientation: o.orientation, gradleImage: o.gradleImage,
+            buildFlavor: o.buildFlavor,
         };
         try {
             const r = await mobile.buildWebApp(picked);
