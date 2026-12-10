@@ -75,3 +75,75 @@ test("hash ignores changes under .git", async () => {
     const h2 = await Static.computeMetaHash(root, null, []);
     assert.equal(h1, h2);
 });
+
+test("moduleInit sets moduleLoaded and notifies waiters before admin-next finishes building", async () => {
+    const saved = { adminNext: Common.adminNext, rootDir: Common.rootDir, init: Static.prototype.init };
+    const savedState = { loaded: Static.moduleLoaded, folders: Static.folders, events: Static.waitEvents };
+    let releaseNext;
+    const nextGate = new Promise((r) => { releaseNext = r; });
+    const inited = [];
+    Static.prototype.init = async function () {
+        inited.push(this.dist);
+        if (this.dist === "admin-next") {
+            await nextGate; // simulates a slow npm ci + build
+            this.status = Static.STATIC_STATUS_LOADED;
+        } else {
+            this.status = Static.STATIC_STATUS_LOADED;
+        }
+    };
+    Common.adminNext = true;
+    Common.rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "static-root-"));
+    Static.moduleLoaded = false;
+    Static.folders = {};
+    Static.waitEvents = [];
+    try {
+        const waiter = Static.waitForModuleInit(5000);
+        await Static.moduleInit(); // must resolve although admin-next is still building
+        assert.equal(Static.moduleLoaded, true);
+        assert.equal(await waiter, true);
+        assert.equal(inited.length, 3);
+        assert.ok(inited.includes("admin-next"), "admin-next init started");
+        assert.equal(Static.folders["admin-next"].status, Static.STATIC_STATUS_BUILD, "still building");
+        releaseNext();
+        await Static.backgroundInit;
+        assert.equal(Static.folders["admin-next"].status, Static.STATIC_STATUS_LOADED);
+    } finally {
+        releaseNext();
+        await Static.backgroundInit;
+        Static.prototype.init = saved.init;
+        Common.adminNext = saved.adminNext;
+        Common.rootDir = saved.rootDir;
+        Static.moduleLoaded = savedState.loaded;
+        Static.folders = savedState.folders;
+        Static.waitEvents = savedState.events;
+        Static.backgroundInit = null;
+    }
+});
+
+test("a failing admin-next build is logged as STATIC_STATUS_ERROR and does not affect moduleLoaded", async () => {
+    const saved = { adminNext: Common.adminNext, rootDir: Common.rootDir, rebuild: Static.prototype.isRebuildNeeded, build: Static.prototype.buildFolder };
+    const savedState = { loaded: Static.moduleLoaded, folders: Static.folders, events: Static.waitEvents };
+    Static.prototype.isRebuildNeeded = async function () { return this.dist === "admin-next"; };
+    Static.prototype.buildFolder = async function () { throw new Error("npm ci failed"); };
+    Common.adminNext = true;
+    Common.rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "static-root-"));
+    Static.moduleLoaded = false;
+    Static.folders = {};
+    Static.waitEvents = [];
+    try {
+        await Static.moduleInit();
+        assert.equal(Static.moduleLoaded, true);
+        await Static.backgroundInit;
+        assert.equal(Static.folders["admin-next"].status, Static.STATIC_STATUS_ERROR);
+        assert.equal(Static.folders["admin"].status, Static.STATIC_STATUS_LOADED);
+    } finally {
+        Static.prototype.isRebuildNeeded = saved.rebuild;
+        Static.prototype.buildFolder = saved.build;
+        Common.adminNext = saved.adminNext;
+        Common.rootDir = saved.rootDir;
+        Static.moduleLoaded = savedState.loaded;
+        Static.folders = savedState.folders;
+        Static.waitEvents = savedState.events;
+        Static.backgroundInit = null;
+    }
+});

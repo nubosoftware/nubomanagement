@@ -212,7 +212,11 @@ const { Subject } = require('await-notify');
             Static.webServer = new nodestatic.Server(Static.staticFolder, {
                 cache: 3600
             });
-            for (const def of Static.folderList()) {
+            const adminNextDef = Static.adminNextFolder;
+            // admin-next may need npm ci + a build: never hold up moduleLoaded (plugin installs into the old admin) for it
+            const defs = Static.folderList();
+            const background = defs.filter((def) => def.dist === adminNextDef.dist);
+            for (const def of defs.filter((def) => def.dist !== adminNextDef.dist)) {
                 let folder = new Static(def.src,def.dist,def.exclude);
                 Static.folders[def.dist] = folder;
                 await folder.init();
@@ -224,10 +228,19 @@ const { Subject } = require('await-notify');
             for (const event of Static.waitEvents) {
                 event.notify();
             }
+
+            // build the new admin in the background; init() logs errors and sets STATIC_STATUS_ERROR
+            for (const def of background) {
+                let folder = new Static(def.src,def.dist,def.exclude);
+                Static.folders[def.dist] = folder;
+                Static.backgroundInit = folder.init();
+            }
         } catch (err) {
             logger.error(`[Static:moduleInit] error: ${err}`,err);
         }
     }
+
+    static backgroundInit = null;
 
     static waitEvents = [];
 
