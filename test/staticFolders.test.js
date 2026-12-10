@@ -3,7 +3,7 @@
 /**
  * Tests for src/staticFolders.js: folder list (admin-next behind Settings adminNext) and the rebuild hash.
  *
- * Run with:  node --test test/staticFolders.test.js
+ * Run with:  node --test --test-force-exit test/staticFolders.test.js
  */
 
 const { test } = require("node:test");
@@ -65,4 +65,13 @@ test("hash changes when a src file changes", async () => {
     fs.writeFileSync(path.join(root, "sub/b.js"), "bigger content");
     const h2 = await Static.computeMetaHash(root, null, ["next"]);
     assert.notEqual(h1, h2);
+});
+
+test("hash ignores changes under .git", async () => {
+    const root = tmpTree({ "a.js": "a", ".git/HEAD": "ref: refs/heads/x" });
+    const h1 = await Static.computeMetaHash(root, null, []);
+    fs.writeFileSync(path.join(root, ".git/HEAD"), "ref: refs/heads/other-branch");
+    fs.writeFileSync(path.join(root, ".git/index"), "new");
+    const h2 = await Static.computeMetaHash(root, null, []);
+    assert.equal(h1, h2);
 });

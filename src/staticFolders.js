@@ -168,14 +168,14 @@ const { Subject } = require('await-notify');
      * Utility function to recuresivle calculate hash of folder
      * @param {*} folder
      * @param {*} inputHash
-     * @param {string[]} exclude - names skipped at the top level of folder (node_modules and dist are always skipped)
+     * @param {string[]} exclude - names skipped at the top level of folder (node_modules, dist and .git are always skipped)
      * @returns
      */
     static async computeMetaHash(folder, inputHash = null, exclude = []) {
         const hash = inputHash ? inputHash : crypto.createHash('sha256');
         const info = await fs.readdir(folder, { withFileTypes: true });
         // construct a string from the modification date, the filename and the filesize
-        const skip = new Set(['node_modules', 'dist', ...exclude]);
+        const skip = new Set(['node_modules', 'dist', '.git', ...exclude]);
         for (let item of info) {
             if (skip.has(item.name)) {
                 continue;
