@@ -24,13 +24,28 @@ const { Subject } = require('await-notify');
     static defaultFolders = [
         {
             src: 'nubo-admin',
-            dist: 'admin'
+            dist: 'admin',
+            // the new admin app lives in nubo-admin/next and is built separately
+            exclude: ['next']
         },
         {
             src: 'nubo-desktop-client',
             dist: 'desktop'
         }
     ];
+    static adminNextFolder = { src: 'nubo-admin/next', dist: 'admin-next' };
+
+    /**
+     * Folders to build and serve: the defaults, plus admin-next when Settings.json has adminNext: true
+     */
+    static folderList() {
+        const list = [...Static.defaultFolders];
+        if (Common.adminNext === true) {
+            list.push(Static.adminNextFolder);
+        }
+        return list;
+    }
+
     static moduleLoaded = false;
     static folders = {};
     static srcRootFolder;
@@ -53,8 +68,9 @@ const { Subject } = require('await-notify');
      * Constructor
      * @param {*} dbItem
      */
-    constructor(src,dist) {
+    constructor(src,dist,exclude = []) {
         this.src = src;
+        this.exclude = exclude;
         this.dist = dist;
         this.srcPath = path.join(Static.srcRootFolder,src);
         this.distPath = path.join(Static.staticFolder,'html',dist);
@@ -92,7 +108,7 @@ const { Subject } = require('await-notify');
                 return true;
             }
             let existingHash = (await fs.readFile(hashPath,"utf-8")).trim();
-            let currentHash = await Static.computeMetaHash(this.srcPath);
+            let currentHash = await Static.computeMetaHash(this.srcPath, null, this.exclude);
             if (currentHash == existingHash) {
                 logger.info(`${this.tag} isRebuildNeeded. hash of src folder (${currentHash}) is the same as dist hash (${existingHash})`);
                 return false;
@@ -117,13 +133,17 @@ const { Subject } = require('await-notify');
             env.PATH = `${Common.nodePath}:${env.PATH}`;
         }
         logger.info(`${this.tag} buildFolder. Building web app...`);
+        if (this.src === Static.adminNextFolder.src && !await Static.fileExists(path.join(this.srcPath,"node_modules"))) {
+            logger.info(`${this.tag} buildFolder. node_modules missing, running npm ci...`);
+            await commonUtils.execCmd("npm",["ci"],{  cwd: this.srcPath, env});
+        }
         let {stdout , stderr} = await commonUtils.execCmd("npm",["run","build"],{  cwd: this.srcPath, env});
         logger.info(`${this.tag} buildFolder. stdout: ${stdout}, stderr: ${stderr}`);
         // copy builded dist to dist folder
         await fs.mkdir(this.distPath,{recursive: true});
         const builtPath = path.join(this.srcPath,"dist");
         await commonUtils.execCmd('cp',["-aT",builtPath,this.distPath]);
-        let currentHash = await Static.computeMetaHash(this.srcPath);
+        let currentHash = await Static.computeMetaHash(this.srcPath, null, this.exclude);
         let hashPath = path.join(this.distPath,".hash");
         await fs.writeFile(hashPath,currentHash,"utf-8");
         logger.info(`${this.tag} buildFolder. Folder built. hash: ${currentHash}`);
@@ -148,13 +168,18 @@ const { Subject } = require('await-notify');
      * Utility function to recuresivle calculate hash of folder
      * @param {*} folder
      * @param {*} inputHash
+     * @param {string[]} exclude - names skipped at the top level of folder (node_modules and dist are always skipped)
      * @returns
      */
-    static async computeMetaHash(folder, inputHash = null) {
+    static async computeMetaHash(folder, inputHash = null, exclude = []) {
         const hash = inputHash ? inputHash : crypto.createHash('sha256');
         const info = await fs.readdir(folder, { withFileTypes: true });
         // construct a string from the modification date, the filename and the filesize
+        const skip = new Set(['node_modules', 'dist', ...exclude]);
         for (let item of info) {
+            if (skip.has(item.name)) {
+                continue;
+            }
             const fullPath = path.join(folder, item.name);
             if (item.isFile()) {
                 const statInfo = await fs.stat(fullPath);
@@ -187,9 +212,9 @@ const { Subject } = require('await-notify');
             Static.webServer = new nodestatic.Server(Static.staticFolder, {
                 cache: 3600
             });
-            for (const defaultFolder of Static.defaultFolders) {
-                let folder = new Static(defaultFolder.src,defaultFolder.dist);
-                Static.folders[defaultFolder.dist] = folder;
+            for (const def of Static.folderList()) {
+                let folder = new Static(def.src,def.dist,def.exclude);
+                Static.folders[def.dist] = folder;
                 await folder.init();
             }
             logger.info(`[Static:moduleInit] module loaded with ${Object.keys(Static.folders).length} folders`);
