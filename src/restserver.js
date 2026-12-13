@@ -81,6 +81,10 @@ var mainFunction = function(err, firstTimeLoad, partOfCluster) {
 
     Common.isRestServer = true;
     logger.info("Starting Rest Server");
+    // plugins loaded before this point skipped their static (admin) folders: set them up now
+    require('./plugin.js').initStaticPluginsAfterRestServerStart().catch((err) => {
+        logger.error(`initStaticPluginsAfterRestServerStart: ${err}`, err);
+    });
 
     var readCerts = function(obj, callback) {
         if(!obj) {

@@ -1047,3 +1047,29 @@ test("two v2 admin entries of one plugin: the first is used, the second refused 
     assert.equal(env.builds.length, 1);
     assert.deepEqual(env.npm.map((c) => c.args[3]), ["two"]);
 });
+
+test("boot order: plugins initialised before the rest server started get their admin folders afterwards", async () => {
+    const moduleJS = makePluginSrc(env.root, { admin: {} });
+    const p = makePlugin("bootp", [{ staticFolder: "admin", path: "../admin" }], moduleJS);
+    const q = new Plugin({ id: "inactivep", active: 0 }); // inactive: never initialised, no staticPlugIns
+    Common.isRestServer = false;
+    await p.initStaticPlugins(); // what init() does at boot: skipped, not the rest server yet
+    assert.equal(p.staticPluginsInitialized, undefined);
+    assert.deepEqual(p.adminPages, { status: "none" });
+    Common.isRestServer = true;
+    Plugin.plugins.bootp = p;
+    Plugin.plugins.inactivep = q;
+    try {
+        await Plugin.initStaticPluginsAfterRestServerStart();
+        assert.deepEqual(p.adminPages, { status: "needsMigration" });
+        await p.adminPagesDone;
+        assert.ok(fs.existsSync(path.join(copyPath("admin", "bootp"), "main.js")));
+        // a second call (or a later init) does not set it up twice
+        await Plugin.initStaticPluginsAfterRestServerStart();
+        assert.deepEqual(env.builds, [{ dist: "admin", plugins: ["bootp"] }]);
+        assert.deepEqual(q.adminPages, { status: "none" });
+    } finally {
+        delete Plugin.plugins.bootp;
+        delete Plugin.plugins.inactivep;
+    }
+});

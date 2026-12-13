@@ -350,6 +350,7 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                 // logger.info(`initStaticPlugins. Not initializing static plugins in non restserver process`);
                 return;
             }
+            this.staticPluginsInitialized = true;
             const Static = require('./staticFolders');
             const entries = [];
             const targets = new Set();
@@ -397,6 +398,20 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                 });
         } catch (err) {
             logger.error(`initStaticPlugins Error. id: ${this.id}, err: ${err}`,err);
+        }
+    }
+
+    /**
+     * Rest server only: set up the static (admin) folders of the plugins that were initialised before
+     * Common.isRestServer was set. At boot, plugins load (and call initStaticPlugins) before restserver's main function
+     * marks the process, so without this their admin pages were only set up after a later activate (SysAid 13821 M5).
+     * A plugin still initialising calls initStaticPlugins itself once it gets there.
+     */
+    static async initStaticPluginsAfterRestServerStart() {
+        for (const plugin of Object.values(Plugin.plugins)) {
+            if (Array.isArray(plugin.staticPlugIns) && !plugin.staticPluginsInitialized) {
+                await plugin.initStaticPlugins();
+            }
         }
     }
 
