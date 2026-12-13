@@ -1206,7 +1206,8 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                     } else {
                         Plugin.pendingUploads.set(packageId, {
                             id: packageId, version: mainPackage.version, name: mainPackage.name,
-                            description: mainPackage.description, active: false,
+                            // the plugins table's active defaults to 1: a new upload is initialised (active) at once
+                            description: mainPackage.description, active: true,
                             status: Plugin.PLUGIN_STATUS_NOT_ACTIVE, error: "", adminPages: { status: 'pending' }
                         });
                     }

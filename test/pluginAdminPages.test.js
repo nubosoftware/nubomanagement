@@ -947,7 +947,7 @@ test("upload: a new plugin is listed as a pending stub until its init runs; a re
     assert.deepEqual(atSend, { status: "pending" });
     const all = fakeRes();
     await Plugin.getAll({}, all);
-    assert.deepEqual(all.body.results.map((r) => [r.id, r.active, r.adminPages.status]), [["newp", false, "pending"]]);
+    assert.deepEqual(all.body.results.map((r) => [r.id, r.active, r.adminPages.status]), [["newp", true, "pending"]]);
     const one = fakeRes();
     await Plugin.getPlugin("newp", {}, one);
     assert.equal(one.body.status, Common.STATUS_OK);
@@ -1057,8 +1057,8 @@ test("boot order: plugins initialised before the rest server started get their a
     assert.equal(p.staticPluginsInitialized, undefined);
     assert.deepEqual(p.adminPages, { status: "none" });
     Common.isRestServer = true;
-    Plugin.plugins.bootp = p;
-    Plugin.plugins.inactivep = q;
+    const saved = Plugin.plugins;
+    Plugin.plugins = { bootp: p, inactivep: q };
     try {
         await Plugin.initStaticPluginsAfterRestServerStart();
         assert.deepEqual(p.adminPages, { status: "needsMigration" });
@@ -1069,7 +1069,6 @@ test("boot order: plugins initialised before the rest server started get their a
         assert.deepEqual(env.builds, [{ dist: "admin", plugins: ["bootp"] }]);
         assert.deepEqual(q.adminPages, { status: "none" });
     } finally {
-        delete Plugin.plugins.bootp;
-        delete Plugin.plugins.inactivep;
+        Plugin.plugins = saved;
     }
 });
