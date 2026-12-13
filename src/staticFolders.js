@@ -10,13 +10,19 @@ const path = require('path');
 const commonUtils = require('./commonUtils.js');
 const nodestatic = require('@nubosoftware/node-static');
 const { Subject } = require('await-notify');
+const StaticOwner = require('./staticOwner.js');
 
 
 
 
 
 /**
- * Management of static folders that server admin and desktop web client
+ * Management of static folders that server admin and desktop web client.
+ *
+ * Only the process that owns the static folders (staticOwner.js: the single rest server, or the cluster worker the
+ * master marked with NUBO_STATIC_OWNER=1) creates the folder objects, cleans the staging folder, builds, and adds or
+ * removes plugin copies. Every other REST worker only serves the built folders (moduleInit marks the module loaded
+ * at once); addPluginToStaticFolder / removePluginFromFolders refuse to run there.
  */
  class Static {
 
@@ -47,6 +53,9 @@ const { Subject } = require('await-notify');
     }
 
     static moduleLoaded = false;
+    /** Settings adminNext when the module was loaded (null: not loaded): admin-next exists only if it was on */
+    static adminNextAtBoot = null;
+    static adminNextWarned = false;
     static folders = {};
     static srcRootFolder;
     static staticFolder;
@@ -170,12 +179,15 @@ const { Subject } = require('await-notify');
     }
 
     /**
-     * commonUtils.execCmd with a timeout. A command killed by the timeout throws an ExecCmdError whose message
+     * commonUtils.execCmd with a timeout that kills the command's whole process group (killTree: npm and the
+     * sh / vue-tsc / vite it started; SIGTERM, then SIGKILL after KILL_GRACE_MS), so a timed-out build never runs on
+     * next to the next one in the same folder. A command killed by the timeout throws an ExecCmdError whose message
      * says "<what> timed out after N min" (errorText puts it first).
      */
     static async execWithTimeout(what, cmd, args, opts, timeoutMs) {
         try {
-            return await commonUtils.execCmd(cmd, args, Object.assign({}, opts, { timeout: timeoutMs }));
+            return await commonUtils.execCmd(cmd, args, Object.assign({}, opts,
+                { timeout: timeoutMs, killTree: true, killGraceMs: Static.KILL_GRACE_MS }));
         } catch (err) {
             if (err instanceof commonUtils.ExecCmdError && err.err && err.err.killed) {
                 const mins = Math.round(timeoutMs / 60000);
@@ -250,6 +262,16 @@ const { Subject } = require('await-notify');
             Static.webServer = new nodestatic.Server(Static.staticFolder, {
                 cache: 3600
             });
+            Static.adminNextAtBoot = Common.adminNext === true;
+            if (!StaticOwner.isOwnerProcess()) {
+                // another worker builds the folders and changes src/plugins: this one only serves them
+                logger.info(`[Static:moduleInit] static folders are built by the owner process (${StaticOwner.ENV}); serving only`);
+                Static.moduleLoaded = true;
+                for (const event of Static.waitEvents) {
+                    event.notify();
+                }
+                return;
+            }
             // staged plugin copies left by a previous run (a copy moves into src/plugins only inside the build queue)
             await fs.rm(path.join(Static.srcRootFolder, Static.STAGING), { recursive: true, force: true }).catch((err) => {
                 logger.warn(`[Static:moduleInit] cannot clean the plugin staging folder: ${err}`);
@@ -327,6 +349,7 @@ const { Subject } = require('await-notify');
     static ERROR_LINES = 20;
     static CHECK_TIMEOUT_MS = 5 * 60 * 1000; // npm run check:plugin
     static BUILD_TIMEOUT_MS = 20 * 60 * 1000; // npm run build, npm ci
+    static KILL_GRACE_MS = 10 * 1000; // after a timeout: SIGTERM to the process group, SIGKILL after this
     static STAGING = '.plugin-staging'; // <static-src>/.plugin-staging/<dist>/: staged plugin copies
 
     /**
@@ -367,9 +390,29 @@ const { Subject } = require('await-notify');
         }
         const manifest = await Static.readAdminManifest(srcPath, pluginId);
         if (manifest && manifest.apiVersion >= 2) {
+            if (Common.adminNext === true && Static.adminNextTurnedOnAtRuntime()) {
+                return { folder: null, admin: true, apiVersion: manifest.apiVersion, message: Static.RESTART_MESSAGE };
+            }
             return { folder: Common.adminNext === true ? Static.ADMIN_NEXT : null, admin: true, apiVersion: manifest.apiVersion };
         }
         return { folder: Static.OLD_ADMIN, admin: true, apiVersion: 1 };
+    }
+
+    static RESTART_MESSAGE = 'The new admin console was turned on (Settings adminNext) after management started: restart management to build it';
+
+    /**
+     * Settings adminNext is on now but was off when the module loaded: the admin-next folder does not exist until
+     * management restarts. Logs a warning once.
+     */
+    static adminNextTurnedOnAtRuntime() {
+        if (Common.adminNext !== true || Static.adminNextAtBoot !== false) {
+            return false;
+        }
+        if (!Static.adminNextWarned) {
+            Static.adminNextWarned = true;
+            logger.warn(`[Static] Settings adminNext was turned on while management runs: the new admin console (admin-next) is built only at startup; restart management`);
+        }
+        return true;
     }
 
     /**
@@ -984,9 +1027,12 @@ const { Subject } = require('await-notify');
                 logger.warn(`plugin ${pluginName}: admin pages use the old (Vue 2) admin API; migrate them (apiVersion 2)`);
             }
             if (!route.folder) {
-                logger.info(`plugin ${pluginName}: apiVersion 2 admin pages not installed: the new admin console is off (Settings adminNext)`);
-                res.message = "The new admin console is off (Settings adminNext)";
+                logger.info(`plugin ${pluginName}: apiVersion 2 admin pages not installed: ${route.message || 'the new admin console is off (Settings adminNext)'}`);
+                res.message = route.message || "The new admin console is off (Settings adminNext)";
                 return res;
+            }
+            if (!StaticOwner.isOwnerProcess()) {
+                throw new Error('not the process that owns the static folders');
             }
             if (route.folder !== staticFolder) {
                 logger.info(`${tag} plugin ${pluginName}: apiVersion ${route.apiVersion} admin pages go to static folder ${route.folder}`);
@@ -1055,6 +1101,9 @@ const { Subject } = require('await-notify');
         try {
             if (!dists.length) {
                 return;
+            }
+            if (!StaticOwner.isOwnerProcess()) {
+                throw new Error('not the process that owns the static folders');
             }
             if (! await Static.waitForModuleLoaded(tag)) {
                 throw new Error('module not loaded!');
