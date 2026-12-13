@@ -20,6 +20,8 @@ const commonUtils = require("../src/commonUtils.js");
 const eventLog = require("../src/eventLog.js");
 const Static = require("../src/staticFolders.js");
 const Plugin = require("../src/plugin.js");
+const StaticOwner = require("../src/staticOwner.js");
+const AdminPagesStore = require("../src/adminPagesStore.js");
 
 const realExecCmd = commonUtils.execCmd;
 
@@ -70,6 +72,9 @@ beforeEach(() => {
             plugins: Plugin.plugins, pluginsLoaded: Plugin.pluginsLoaded, pluginsFolder: Plugin.pluginsFolder,
             sendMessage: Plugin.sendMessage, buildPluginFolder: Plugin.buildPluginFolder, db: Common.db,
             logAdminEvent: eventLog.logAdminEvent,
+            ownerOverride: StaticOwner.override, storeBackend: AdminPagesStore.backend,
+            adminNextAtBoot: Static.adminNextAtBoot, adminNextWarned: Static.adminNextWarned,
+            pendingUploads: Plugin.pendingUploads, killGrace: Static.KILL_GRACE_MS, rootDir: Common.rootDir,
         },
         builds: [],
         npm: [],
@@ -142,6 +147,13 @@ afterEach(async () => {
     Plugin.buildPluginFolder = s.buildPluginFolder;
     Common.db = s.db;
     eventLog.logAdminEvent = s.logAdminEvent;
+    StaticOwner.override = s.ownerOverride;
+    AdminPagesStore.backend = s.storeBackend;
+    Static.adminNextAtBoot = s.adminNextAtBoot;
+    Static.adminNextWarned = s.adminNextWarned;
+    Static.KILL_GRACE_MS = s.killGrace;
+    Common.rootDir = s.rootDir;
+    Plugin.pendingUploads = s.pendingUploads;
     Plugin.pendingUploads.clear();
     fs.rmSync(env.root, { recursive: true, force: true });
 });
@@ -1071,4 +1083,361 @@ test("boot order: plugins initialised before the rest server started get their a
     } finally {
         Plugin.plugins = saved;
     }
+});
+
+// ---------------------------------------------------------------- several REST workers (branch review should-fix 1)
+
+/** A fake Redis with the commands AdminPagesStore uses (promise API, PX expiry) */
+function fakeRedis() {
+    const kv = new Map();
+    const hashes = new Map();
+    const live = (k) => {
+        const e = kv.get(k);
+        if (e && e.exp && e.exp < Date.now()) {
+            kv.delete(k);
+            return null;
+        }
+        return e || null;
+    };
+    return {
+        kv, hashes,
+        async get(k) { const e = live(k); return e ? e.v : null; },
+        async mget(keys) { return keys.map((k) => { const e = live(k); return e ? e.v : null; }); },
+        async set(k, v, px, ms) { kv.set(k, { v, exp: px === "PX" ? Date.now() + ms : 0 }); return "OK"; },
+        async del(k) { kv.delete(k); hashes.delete(k); return 1; },
+        async hset(k, f, v) { if (!hashes.has(k)) { hashes.set(k, new Map()); } hashes.get(k).set(f, v); return 1; },
+        async hgetall(k) { const h = hashes.get(k); return h && h.size ? Object.fromEntries(h) : null; },
+        async hdel(k, f) { const h = hashes.get(k); if (h) { h.delete(f); } return 1; },
+        async pexpire() { return 1; },
+    };
+}
+
+/**
+ * Two REST workers of one installation in this test process: each has its own Plugin.plugins / pendingUploads and
+ * ownership; they share the static folders on disk and the (fake) Redis. Messages sent on the "plugin" channel are
+ * queued and delivered to every worker by deliver().
+ */
+function twoWorkers() {
+    const redis = fakeRedis();
+    AdminPagesStore.backend = redis;
+    const mk = (name, owner) => ({ name, owner, plugins: {}, pendingUploads: new Map() });
+    const w = { redis, A: mk("A", true), B: mk("B", false), queue: [] };
+    let current = null;
+    w.as = async (worker, fn) => {
+        assert.equal(current, null, "one worker at a time");
+        current = worker;
+        StaticOwner.override = () => worker.owner;
+        Plugin.plugins = worker.plugins;
+        Plugin.pendingUploads = worker.pendingUploads;
+        try {
+            return await fn();
+        } finally {
+            current = null;
+        }
+    };
+    Plugin.sendMessage = (msg) => { w.queue.push(JSON.stringify(msg)); };
+    w.deliver = async (order = [w.B, w.A]) => {
+        const msgs = w.queue.splice(0);
+        for (const m of msgs) {
+            for (const worker of order) {
+                await w.as(worker, () => Plugin.handleMessage(m));
+            }
+        }
+    };
+    w.get = (worker, id) => w.as(worker, async () => {
+        const all = fakeRes();
+        await Plugin.getAll({}, all);
+        const one = fakeRes();
+        await Plugin.getPlugin(id, {}, one);
+        const fromAll = (all.body.results || []).find((r) => r.id === id);
+        return { all: fromAll ? fromAll.adminPages : undefined, one: one.body.plugin ? one.body.plugin.adminPages : undefined };
+    });
+    Plugin.pluginsLoaded = true;
+    return w;
+}
+
+/** The DB row of an installed plugin package (installedPlugin) as handleMessage's findOne returns it */
+function dbRowOf(id, active) {
+    const row = { id, active, packagehash: "ph", version: "1", name: id, description: "" };
+    row.save = async () => {};
+    return row;
+}
+
+test("two workers: only the owner copies and builds; the non-owner's GET sees pending, building, ok", async () => {
+    const w = twoWorkers();
+    installedPlugin("dual", { staticFoldersPlugins: [{ staticFolder: "admin", path: "admin-next" }] }, 0);
+    const row = dbRowOf("dual", 0);
+    Common.db = { Plugins: { findOne: async () => row } };
+    for (const worker of [w.A, w.B]) {
+        await w.as(worker, async () => { worker.plugins.dual = new Plugin(dbRowOf("dual", 0)); });
+    }
+    const hold = gate();
+    env.buildHook = async () => { await hold.p; };
+
+    // the admin activates the plugin through worker B (not the owner)
+    await w.as(w.B, async () => {
+        const res = fakeRes();
+        await Plugin.update("dual", { params: { active: true } }, res);
+        assert.equal(res.body.status, Common.STATUS_OK);
+    });
+    row.active = 1;
+    assert.deepEqual(await w.get(w.A, "dual"), { all: { status: "pending" }, one: { status: "pending" } }, "worker A sees B's pending");
+
+    // B runs the init first: no copy, no build, no status change
+    await w.as(w.B, () => Plugin.handleMessage(w.queue[0]));
+    assert.ok(!fs.existsSync(copyPath("admin-next", "dual")));
+    assert.deepEqual(env.builds, []);
+    assert.deepEqual(env.npm, []);
+    assert.deepEqual(await w.get(w.B, "dual"), { all: { status: "pending" }, one: { status: "pending" } });
+
+    // the owner runs it: copy, check, build
+    await w.as(w.A, () => Plugin.handleMessage(w.queue.shift()));
+    assert.deepEqual(await w.get(w.B, "dual"), { all: { status: "building" }, one: { status: "building" } });
+    hold.open();
+    await w.A.plugins.dual.adminPagesDone;
+    assert.equal(w.B.plugins.dual.adminPagesDone, null, "B never queued static work");
+    assert.deepEqual(env.builds, [{ dist: "admin-next", plugins: ["dual"] }]);
+    assert.deepEqual(env.npm.map((c) => c.args[3]), ["dual"]);
+    for (const worker of [w.A, w.B]) {
+        assert.deepEqual(await w.get(worker, "dual"), { all: { status: "ok" }, one: { status: "ok" } }, `worker ${worker.name}`);
+    }
+
+    // deactivate through B: only the owner removes the copy (and rebuilds); both report none
+    env.builds = [];
+    await w.as(w.B, () => Plugin.update("dual", { params: { active: false } }, fakeRes()));
+    row.active = 0;
+    await w.as(w.B, () => Plugin.handleMessage(w.queue[0]));
+    assert.ok(fs.existsSync(copyPath("admin-next", "dual")), "B leaves the copy alone");
+    await w.as(w.A, () => Plugin.handleMessage(w.queue.shift()));
+    await waitFor(() => !fs.existsSync(copyPath("admin-next", "dual")));
+    await Static.folders["admin-next"]._building;
+    assert.deepEqual(env.builds, [{ dist: "admin-next", plugins: [] }]);
+    for (const worker of [w.A, w.B]) {
+        assert.deepEqual(await w.get(worker, "dual"), { all: { status: "none" }, one: { status: "none" } });
+    }
+});
+
+test("two workers: a new upload on the non-owner is listed by both with the owner's status; pending expires after 10 min", async () => {
+    const w = twoWorkers();
+    const { req } = setupUpload(GOOD_MODULE);
+    Plugin.pluginsLoaded = true;
+    await w.as(w.B, () => Plugin.upload(req, fakeRes()));
+    // A has not run the init yet: it lists B's stub
+    assert.deepEqual(await w.get(w.A, "newp"), { all: { status: "pending" }, one: { status: "pending" } });
+    await w.as(w.A, async () => {
+        const all = fakeRes();
+        await Plugin.getAll({}, all);
+        assert.deepEqual(all.body.results.map((r) => [r.id, r.active, r.name]), [["newp", true, "newp"]]);
+        assert.equal(all.body.results[0].at, undefined);
+    });
+    // the owner progresses while A still lists the stub: the stub shows the shared status
+    await AdminPagesStore.set("newp", { status: "building" });
+    assert.deepEqual(await w.get(w.B, "newp"), { all: { status: "building" }, one: { status: "building" } });
+
+    // nobody runs the init (message lost): after 10 min the stub is gone and the status reads none
+    const old = Date.now() - AdminPagesStore.PENDING_TTL_MS - 1000;
+    await AdminPagesStore.set("newp", { status: "pending" });
+    const rec = JSON.parse(w.redis.kv.get("plugin_adminPages_newp").v);
+    w.redis.kv.get("plugin_adminPages_newp").v = JSON.stringify(Object.assign(rec, { at: old }));
+    const h = w.redis.hashes.get("plugin_pendingUploads");
+    h.set("newp", JSON.stringify(Object.assign(JSON.parse(h.get("newp")), { at: old })));
+    w.B.pendingUploads.get("newp").at = old;
+    for (const worker of [w.A, w.B]) {
+        await w.as(worker, async () => {
+            const all = fakeRes();
+            await Plugin.getAll({}, all);
+            assert.deepEqual(all.body.results, [], `worker ${worker.name}: expired stub not listed`);
+        });
+    }
+    assert.equal(w.redis.hashes.get("plugin_pendingUploads").size, 0, "expired stub dropped");
+    assert.deepEqual(await AdminPagesStore.get("newp"), { status: "none" }, "expired pending reads none");
+    assert.equal(AdminPagesStore.ttlOf("pending"), 10 * 60 * 1000);
+});
+
+test("two workers: an upload whose init finds no DB row is dropped everywhere; a lookup error leaves only the TTL", async () => {
+    const w = twoWorkers();
+    const { req } = setupUpload(GOOD_MODULE);
+    await w.as(w.B, () => Plugin.upload(req, fakeRes()));
+    Common.db = { Plugins: { findOne: async () => { throw new Error("db down"); } } };
+    await w.deliver();
+    assert.equal(w.B.pendingUploads.size, 0, "local stub removed even when the lookup throws");
+    assert.ok(w.redis.hashes.get("plugin_pendingUploads").has("newp"), "shared stub left to its TTL");
+    w.queue.push(JSON.stringify({ command: "init", pluginId: "newp" }));
+    Common.db = { Plugins: { findOne: async () => null } };
+    await w.deliver();
+    assert.ok(!w.redis.hashes.get("plugin_pendingUploads") || !w.redis.hashes.get("plugin_pendingUploads").has("newp"));
+    assert.equal(await AdminPagesStore.get("newp"), null);
+});
+
+test("a non-owner worker's moduleInit never cleans staging or unbuilt copies, and never builds or changes src/plugins", async () => {
+    const stagedFile = path.join(Static.srcRootFolder, Static.STAGING, "admin-next", "x-123", "main.js");
+    write(stagedFile, "staged by the owner");
+    write(path.join(copyPath("admin-next", "unbuilt"), "main.js"), "moved in by the owner, not built yet");
+    StaticOwner.override = () => false;
+    Common.rootDir = env.root;
+    const folders = Static.folders;
+    Static.moduleLoaded = false;
+    Static.folders = {};
+    try {
+        await Static.moduleInit();
+        assert.equal(Static.moduleLoaded, true, "serves at once");
+        assert.deepEqual(Object.keys(Static.folders), [], "no folder objects, no build queue");
+    } finally {
+        Static.folders = folders;
+    }
+    assert.ok(fs.existsSync(stagedFile));
+    assert.ok(fs.existsSync(copyPath("admin-next", "unbuilt")));
+    const moduleJS = makePluginSrc(env.root, { "admin-next": { v2: true } });
+    const r = await Static.addPluginToStaticFolder("admin", path.join(path.dirname(moduleJS), "../admin-next"), "unbuilt");
+    assert.equal(r.ok, false);
+    assert.match(r.message, /not the process that owns the static folders/);
+    await Static.removePluginFromFolders(["admin-next"], "unbuilt");
+    assert.ok(fs.existsSync(copyPath("admin-next", "unbuilt")));
+    assert.deepEqual(env.builds, []);
+    assert.deepEqual(env.npm, []);
+});
+
+test("owner failover: the replacement owner's startup rewrites every status left by the old owner", async () => {
+    const w = twoWorkers();
+    // the old owner died in the middle of a build: its record says building, its copy has no .hash
+    await AdminPagesStore.set("fo", { status: "building" });
+    await AdminPagesStore.set("gone", { status: "ok" });
+    write(path.join(copyPath("admin-next", "fo"), "main.js"), "half done");
+    write(path.join(copyPath("admin-next", "gone"), "main.js"), "of a plugin now inactive");
+    write(path.join(copyPath("admin-next", "gone"), ".hash"), "h");
+    // the new owner (fresh process) boots: plugins load before the rest server starts, then their folders are set up
+    const C = { name: "C", owner: true, plugins: {}, pendingUploads: new Map() };
+    const fo = installedPlugin("fo", { staticFoldersPlugins: [{ staticFolder: "admin", path: "admin-next" }] });
+    const gone = installedPlugin("gone", { staticFoldersPlugins: [{ staticFolder: "admin", path: "admin-next" }] }, 0);
+    await w.as(C, async () => {
+        Common.isRestServer = false;
+        await fo.init();
+        await gone.init();
+        assert.deepEqual(await AdminPagesStore.get("fo"), { status: "building" }, "nothing written before the rest server starts");
+        Common.isRestServer = true;
+        await Plugin.initStaticPluginsAfterRestServerStart();
+    });
+    await fo.adminPagesDone;
+    await gone.adminPagesDone;
+    assert.deepEqual(await w.get(w.B, "fo"), { all: undefined, one: undefined }, "B does not know the plugins (no init sent)");
+    assert.deepEqual(await AdminPagesStore.get("fo"), { status: "ok" });
+    assert.deepEqual(await AdminPagesStore.get("gone"), { status: "none" });
+    assert.ok(!fs.existsSync(copyPath("admin-next", "gone")));
+    assert.ok(fs.existsSync(path.join(copyPath("admin-next", "fo"), ".hash")), "re-copied, checked, built");
+});
+
+test("owner: single process (no cluster) owns; a cluster worker owns only with NUBO_STATIC_OWNER=1; daemon never", () => {
+    StaticOwner.override = null;
+    assert.equal(StaticOwner.isOwnerProcess(), true);
+    assert.equal(StaticOwner.isOwner(), true);
+    Common.isDaemonProcess = true;
+    assert.equal(StaticOwner.isOwner(), false);
+    Common.isDaemonProcess = false;
+    Common.isRestServer = false;
+    assert.equal(StaticOwner.isOwner(), false);
+    Common.isRestServer = true;
+    const script = path.join(env.root, "cluster-owner.js");
+    fs.writeFileSync(script, `
+        const cluster = require("cluster");
+        if (cluster.isPrimary) {
+            const seen = [];
+            for (const v of ["1", "0"]) {
+                cluster.fork({ NUBO_STATIC_OWNER: v }).on("message", (m) => { seen.push(m); if (seen.length === 2) { console.log(JSON.stringify(seen.sort())); process.exit(0); } });
+            }
+        } else {
+            process.send(process.env.NUBO_STATIC_OWNER + ":" + (cluster.isWorker && process.env.NUBO_STATIC_OWNER === "1"));
+            setTimeout(() => process.exit(0), 50);
+        }`);
+    const r = require("child_process").spawnSync(process.execPath, [script], { encoding: "utf-8", timeout: 10000 });
+    assert.equal(r.stdout.trim(), JSON.stringify(["0:false", "1:true"]));
+    // the master gives ownership to its first worker and to the replacement of an owner that exited
+    const src = fs.readFileSync(path.join(__dirname, "../src/multithreadserver.js"), "utf-8");
+    assert.match(src, /forkWorker\(i === 0\)/);
+    assert.match(src, /forkWorker\(wasStaticOwner\)/);
+});
+
+// ---------------------------------------------------------------- build timeout kills the process tree (should-fix 4)
+
+function alive(pid) {
+    try {
+        process.kill(pid, 0);
+    } catch (err) {
+        return false;
+    }
+    try {
+        return fs.readFileSync(`/proc/${pid}/stat`, "utf-8").split(") ")[1][0] !== "Z"; // a zombie is dead
+    } catch (err) {
+        return false;
+    }
+}
+
+/** node -e script: starts a grandchild (sleep 30, its own stdio), writes its pid, then waits; ignoreTerm: SIGTERM ignored */
+function treeScript(pidFile, ignoreTerm) {
+    return `
+        const c = require("child_process").spawn("sleep", ["30"], { stdio: "ignore" });
+        require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(c.pid));
+        ${ignoreTerm ? 'process.on("SIGTERM", () => {});' : ""}
+        console.log("started");
+        setInterval(() => {}, 1000);`;
+}
+
+test("a timed-out command's whole process group is killed: the grandchild does not outlive it", async () => {
+    const pidFile = path.join(env.root, "grandchild.pid");
+    const t0 = Date.now();
+    await assert.rejects(Static.execWithTimeout("fake build", process.execPath, ["-e", treeScript(pidFile, false)], {}, 500),
+        (err) => err.timedOut === true && /fake build timed out/.test(err.message) && /started/.test(err.stdout));
+    const pid = Number(fs.readFileSync(pidFile, "utf-8"));
+    await waitFor(() => !alive(pid), 2000);
+    assert.ok(Date.now() - t0 < Static.KILL_GRACE_MS, "SIGTERM was enough: no grace wait");
+});
+
+test("a timed-out command that ignores SIGTERM gets SIGKILL after the grace period, with its group", async () => {
+    Static.KILL_GRACE_MS = 300;
+    const pidFile = path.join(env.root, "grandchild.pid");
+    const t0 = Date.now();
+    await assert.rejects(Static.execWithTimeout("stubborn", process.execPath, ["-e", treeScript(pidFile, true)], {}, 400),
+        (err) => err.timedOut === true);
+    const took = Date.now() - t0;
+    assert.ok(took >= 650 && took < 5000, `took ${took} ms`);
+    const pid = Number(fs.readFileSync(pidFile, "utf-8"));
+    await waitFor(() => !alive(pid), 2000);
+});
+
+test("execCmd killTree: success and failure keep execCmd's result shape", async () => {
+    const ok = await commonUtils.execCmd(process.execPath, ["-e", "console.log('out'); console.error('err')"], { killTree: true, timeout: 5000 });
+    assert.deepEqual(ok, { stdout: "out\n", stderr: "err\n" });
+    await assert.rejects(commonUtils.execCmd(process.execPath, ["-e", "console.error('bad'); process.exit(3)"], { killTree: true }),
+        (err) => err instanceof commonUtils.ExecCmdError && err.err.code === 3 && err.err.killed === false && err.stderr === "bad\n");
+    await assert.rejects(commonUtils.execCmd("/nonexistent/cmd", [], { killTree: true }), (err) => err instanceof commonUtils.ExecCmdError);
+});
+
+// ---------------------------------------------------------------- nits (branch review #12)
+
+test("upload refuses a scoped package id with a clear message", async () => {
+    Plugin.plugins = {};
+    const { req, created } = setupUpload(GOOD_MODULE);
+    const build = Plugin.buildPluginFolder;
+    Plugin.buildPluginFolder = async (...args) => Object.assign(await build(...args), { name: "@corp/x" });
+    const res = fakeRes();
+    await Plugin.upload(req, res);
+    assert.equal(res.body.status, Common.STATUS_ERROR);
+    assert.match(res.body.message, /plugin id must be a plain npm name/);
+    assert.deepEqual(created, []);
+    assert.deepEqual(fs.readdirSync(Plugin.pluginsFolder), [], "sandbox removed");
+});
+
+test("adminNext turned on after startup: v2 pages are not routed, status none says restart; warned once", async () => {
+    Static.adminNextAtBoot = false;
+    Static.adminNextWarned = false;
+    Common.adminNext = true;
+    const a = v2Plugin("late");
+    await a.initStaticPlugins();
+    await a.adminPagesDone;
+    assert.equal(a.adminPages.status, "none");
+    assert.match(a.adminPages.message, /restart management/);
+    assert.ok(!fs.existsSync(copyPath("admin-next", "late")));
+    assert.equal(Static.adminNextWarned, true);
+    assert.equal(Static.adminNextTurnedOnAtRuntime(), true);
+    Static.adminNextAtBoot = true;
+    assert.equal(Static.adminNextTurnedOnAtRuntime(), false);
 });

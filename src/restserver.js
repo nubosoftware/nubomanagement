@@ -76,8 +76,11 @@ var mainFunction = function(err, firstTimeLoad, partOfCluster) {
 
 
 
-    if (!firstTimeLoad)// execute the following code only in the first time
+    if (!firstTimeLoad) { // execute the following code only in the first time
+        // Settings reloaded: admin-next is set up only at startup (warns once when adminNext was turned on)
+        require('./staticFolders').adminNextTurnedOnAtRuntime();
         return;
+    }
 
     Common.isRestServer = true;
     logger.info("Starting Rest Server");

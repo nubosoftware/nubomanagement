@@ -9,6 +9,7 @@ const validate = require("validate.js");
 const path = require('path');
 var fs = require("fs");
 const execFile = require('child_process').execFile;
+const spawn = require('child_process').spawn;
 
 function webclientAllowedToaccess(ip) {
 
@@ -172,6 +173,9 @@ class ExecCmdError extends Error {
  * @returns Promise
  */
 function execCmd(cmd,params,options) {
+    if (options && options.killTree) {
+        return execCmdTree(cmd, params, options);
+    }
     return new Promise((resolve, reject) => {
         let opts = {maxBuffer: 1024 * 1024 * 10};
         if (options) {
@@ -192,6 +196,121 @@ function execCmd(cmd,params,options) {
     });
 }
 
+
+/** process groups of running execCmdTree commands (pid of the group leader) */
+const activeTrees = new Set();
+let treeExitHook = false;
+
+/**
+ * Send a signal to a whole process group. Returns false when the group is gone.
+ */
+function killTree(pid, signal) {
+    try {
+        process.kill(-pid, signal);
+        return true;
+    } catch (err) {
+        if (err.code !== 'ESRCH') {
+            logger.warn(`killTree: cannot send ${signal} to process group ${pid}: ${err}`);
+        }
+        return false;
+    }
+}
+
+/**
+ * execCmd with options.killTree: the command runs in its own process group (spawn detached), and its timeout
+ * (options.timeout, ms) kills the whole group, so the processes it started (npm -> sh -> vue-tsc / vite) never outlive
+ * it: SIGTERM to the group, then SIGKILL after options.killGraceMs (default 10 s); once the command is gone the group
+ * gets a SIGKILL as well, for any child that left its stdout/stderr. The promise settles when the command's output is
+ * closed. A command killed by the timeout rejects with an ExecCmdError whose err has killed = true (as execFile's).
+ * A process exit kills the running groups (they are detached, so they would survive it otherwise).
+ * Same result shape as execCmd: {stdout, stderr}; a failure rejects with ExecCmdError.
+ */
+function execCmdTree(cmd, params, options) {
+    const { timeout, killGraceMs, maxBuffer, killTree: _kt, ...rest } = options;
+    const grace = killGraceMs > 0 ? killGraceMs : 10000;
+    const max = maxBuffer > 0 ? maxBuffer : 1024 * 1024 * 10;
+    if (!treeExitHook) {
+        treeExitHook = true;
+        process.on('exit', () => {
+            for (const pid of activeTrees) {
+                killTree(pid, 'SIGKILL');
+            }
+        });
+    }
+    return new Promise((resolve, reject) => {
+        let child;
+        try {
+            child = spawn(cmd, params || [], Object.assign({}, rest, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] }));
+        } catch (err) {
+            reject(new ExecCmdError(`${err}`, err, "", ""));
+            return;
+        }
+        let stdout = "";
+        let stderr = "";
+        let timedOut = false;
+        let timer = null;
+        let graceTimer = null;
+        let done = false;
+        const keep = (buf, chunk) => {
+            const s = buf + chunk;
+            return s.length > max ? s.slice(s.length - max) : s;
+        };
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdout.on('data', (d) => { stdout = keep(stdout, d); });
+        child.stderr.on('data', (d) => { stderr = keep(stderr, d); });
+        if (child.pid) {
+            activeTrees.add(child.pid);
+        }
+        const finish = () => {
+            done = true;
+            clearTimeout(timer);
+            clearTimeout(graceTimer);
+            if (child.pid) {
+                activeTrees.delete(child.pid);
+            }
+        };
+        if (timeout > 0) {
+            timer = setTimeout(() => {
+                timedOut = true;
+                killTree(child.pid, 'SIGTERM');
+                graceTimer = setTimeout(() => {
+                    if (!done) {
+                        logger.warn(`execCmd: ${cmd} did not stop after SIGTERM; sending SIGKILL to its process group`);
+                        killTree(child.pid, 'SIGKILL');
+                    }
+                }, grace);
+            }, timeout);
+        }
+        child.on('error', (err) => {
+            if (done) {
+                return;
+            }
+            finish();
+            reject(new ExecCmdError(`${err}`, err, stdout, stderr));
+        });
+        child.on('close', (code, signal) => {
+            if (done) {
+                return;
+            }
+            if (timedOut) {
+                // the command is gone: whatever is left of its group goes too
+                killTree(child.pid, 'SIGKILL');
+            }
+            finish();
+            if (code === 0 && !timedOut) {
+                resolve({ stdout, stderr });
+                return;
+            }
+            const err = new Error(`Command failed: ${[cmd, ...(params || [])].join(' ')}` +
+                (timedOut ? ` (timed out after ${timeout} ms)` : signal ? ` (signal ${signal})` : ` (exit code ${code})`));
+            err.code = code;
+            err.signal = signal;
+            err.killed = timedOut;
+            reject(new ExecCmdError(`${err.message}`, err, stdout, stderr));
+        });
+    });
+}
 
 /**
  * Genrate random X digit number
@@ -220,6 +339,7 @@ module.exports = {
     getUploadDir: getUploadDir,
     moveFile: moveFile,
     execCmd,
+    execCmdTree,
     ExecCmdError,
     generateRandomSMSCode
 }
