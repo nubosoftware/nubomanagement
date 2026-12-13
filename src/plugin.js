@@ -51,6 +51,14 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
     status;
     error = "";
     staticPlugIns = [];
+    /**
+     * Status of the plugin's pages for the new admin console (rest server process only):
+     * none (no admin folder, plugin inactive, or apiVersion 2 pages while adminNext is off) | building | ok |
+     * needsMigration (old Vue 2 admin pages only) | buildFailed (message = first error lines)
+     * @type {{status: 'none'|'building'|'ok'|'needsMigration'|'buildFailed', message?: string}}
+     */
+    adminPages = { status: 'none' };
+    adminPagesDone = null; // promise that settles when the admin pages status is final
     pluginInitResponse;
     publicRoutes = [];
     sessionType = undefined;
@@ -113,7 +121,7 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
             }
             logger.info(`Updating plugin folder`);
             // check if path exist and delete it
-            if (Plugin.fileExists(this.pluginFolderPath)) {
+            if (await Plugin.fileExists(this.pluginFolderPath)) {
                 // delete existing path
                 await fs.rm(this.pluginFolderPath,{recursive: true});
             }
@@ -303,7 +311,10 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
     }
 
     /**
-     * Initialize static folders plugins available in the plugin
+     * Initialize static folders plugins available in the plugin.
+     * Routes each entry (admin entries by their nubo-admin-plugin.json), sets adminPages right away
+     * (building / needsMigration / none) and records the final status when the copies and builds finish
+     * (adminPagesDone). Builds are not awaited here: they can take minutes.
      */
     async initStaticPlugins() {
         try {
@@ -316,12 +327,42 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                 return;
             }
             const Static = require('./staticFolders');
+            const entries = [];
             for (const staticPlugIn of this.staticPlugIns) {
-                let staticFolder = staticPlugIn.staticFolder;
-                let pluginName = this.id;
-                let srcPath = path.join(path.dirname(this.moduleJS),staticPlugIn.path);
-                Static.addPluginToStaticFolder(staticFolder,srcPath,pluginName); // do not wait for this
+                const srcPath = path.join(path.dirname(this.moduleJS),staticPlugIn.path);
+                const route = await Static.routeStaticPlugin(staticPlugIn.staticFolder, srcPath, this.id);
+                entries.push({ staticFolder: staticPlugIn.staticFolder, srcPath, route });
             }
+            const v2 = entries.find((e) => e.route.admin && e.route.apiVersion >= 2);
+            const hasV1 = entries.some((e) => e.route.admin && e.route.apiVersion < 2);
+            if (v2) {
+                this.adminPages = v2.route.folder ? { status: 'building' } :
+                    { status: 'none', message: 'The new admin console is off (Settings adminNext)' };
+            } else {
+                this.adminPages = { status: hasV1 ? 'needsMigration' : 'none' };
+            }
+            // a copy left in the admin folder this plugin no longer routes to (e.g. upgraded from v1 to v2 only)
+            const stale = [];
+            if (entries.some((e) => e.route.admin)) {
+                for (const dist of [Static.OLD_ADMIN, Static.ADMIN_NEXT]) {
+                    if (!entries.some((e) => e.route.admin && e.route.folder === dist)) {
+                        stale.push(dist);
+                    }
+                }
+            }
+            const adds = entries.map((e) => Static.addPluginToStaticFolder(e.staticFolder, e.srcPath, this.id, e.route));
+            this.adminPagesDone = Promise.all([Promise.all(adds), Static.removePluginFromFolders(stale, this.id)])
+                .then(([results]) => {
+                    const v2Index = v2 ? entries.indexOf(v2) : -1;
+                    if (v2Index >= 0 && v2.route.folder) {
+                        const r = results[v2Index];
+                        this.adminPages = r.ok ? { status: 'ok' } : { status: 'buildFailed', message: r.message || 'Build failed' };
+                        logger.info(`plugin ${this.id}: admin pages status: ${this.adminPages.status}`);
+                    }
+                })
+                .catch((err) => {
+                    logger.error(`initStaticPlugins Error. id: ${this.id}, err: ${err}`,err);
+                });
         } catch (err) {
             logger.error(`initStaticPlugins Error. id: ${this.id}, err: ${err}`,err);
         }
@@ -337,12 +378,13 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                 return;
             }
             const Static = require('./staticFolders');
-            for (const staticPlugIn of this.staticPlugIns) {
-                let staticFolder = staticPlugIn.staticFolder;
-                let pluginName = this.id;
-                Static.removePluginFromStaticFolder(staticFolder,pluginName); // do not wait for this
+            // "admin" covers both admin apps (the manifest decided where the copy went); a plugin may declare it twice
+            const folders = new Set(this.staticPlugIns.map((staticPlugIn) => staticPlugIn.staticFolder));
+            for (const staticFolder of folders) {
+                Static.removePluginFromStaticFolder(staticFolder,this.id); // do not wait for this
             }
             this.staticPlugIns = [];
+            this.adminPages = { status: 'none' };
 
         } catch (err) {
             logger.error(`removeStaticPlugins Error. id: ${this.id}, err: ${err}`,err);
@@ -614,6 +656,10 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                         logger.info(`handleMessage. New plugin: ${msg.pluginId}`);
                     }
                     let plugin = new Plugin(dbItem);
+                    if (oldPlugin && dbItem.active == 1) {
+                        // keep showing the last admin pages status until init recomputes it
+                        plugin.adminPages = oldPlugin.adminPages;
+                    }
                     // initialize plugin
                     await plugin.init();
                 } else if (msg.command == "delete") {
@@ -696,7 +742,7 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
             let results = [];
             for (const id in Plugin.plugins) {
                 const plugin = Plugin.plugins[id];
-                results.push(_.pick(plugin,"id","version","name","description","active","status","error"));
+                results.push(_.pick(plugin,"id","version","name","description","active","status","error","adminPages"));
             }
             // logger.info(`getAll. results: ${JSON.stringify(results,null,2)}`);
             res.send({
@@ -728,7 +774,7 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
             if (!plugin) {
                 throw new Error(`Plugin not found: ${id}`);
             }
-            let pluginRes = _.pick(plugin,"id","version","name","description","active","status","error","configuration","confDescriptions")
+            let pluginRes = _.pick(plugin,"id","version","name","description","active","status","error","adminPages","configuration","confDescriptions")
             
             // Filter secret values in configuration for API response
             if (pluginRes.configuration && pluginRes.confDescriptions) {
@@ -820,7 +866,8 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
             if (!plugin) {
                 throw new Error(`Plugin not found: ${id}`);
             }
-            if (req.params.active === undefined) {
+            // active is optional: a body with only configuration saves the configuration (C14)
+            if (req.params.active === undefined && req.params.configuration === undefined) {
                 throw new Error(`Update. Invalid parameter`);
             }
             if (req.params.configuration) {
@@ -899,7 +946,7 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                     }
                     
                     plugin.dbItem.configuration = JSON.stringify(encryptedConf);
-                    logger.info(`Plugin configuration changed: ${plugin.dbItem.configuration}}`);
+                    logger.info(`Plugin ${plugin.id} configuration changed. keys: ${Object.keys(newConf).join(", ")}`);
                     await plugin.dbItem.save();
                     // if (plugin.active) {
                         logger.info(`Plugin configuration changed. Restarting plugin`);
@@ -909,7 +956,9 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                     // }
                 }
             }
-            if (req.params.active && !plugin.active) {
+            if (req.params.active === undefined) {
+                // configuration-only save: leave the active state alone
+            } else if (req.params.active && !plugin.active) {
                 plugin.active = true;
                 plugin.dbItem.active = 1;
                 //await plugin.init();
@@ -940,7 +989,7 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                 message: "Request was fulfilled",
             });
         } catch (err) {
-            logger.error(`Error delete plugin: ${err}`,err);
+            logger.error(`Error update plugin: ${err}`,err);
             res.send({
                 status: Common.STATUS_ERROR,
                 message: "Internal error"
@@ -988,6 +1037,7 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
             }
             logger.info("Upload plugin: "+JSON.stringify(files,null,2));
             var fkeys = Object.keys(files);
+            const uploadedIds = [];
             for (const fkey of fkeys) {
                 const file = files[fkey];
                 let sandboxPath = await Plugin.createUploadSandbox();
@@ -1031,6 +1081,10 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                     }
 
                     logger.info(`Plugin module validated!`);
+                    if (updatePlugin) {
+                        // stop the running plugin only now that the new package is valid (FLAG 0-8)
+                        await updatePlugin.deinit(false);
+                    }
                     // rename sandbox folder to plugin folder
                     let pluginFolderName = `plugin_${packageId}`;
                     let pluginFolderPath = path.join(Plugin.pluginsFolder,pluginFolderName);
@@ -1084,18 +1138,24 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                     // send init message to plugin managers
                     Plugin.sendMessage({command: "init", pluginId: packageId});
                     //Common.redisClient.publish("plugin", `init:${packageId}`);
+                    uploadedIds.push(packageId);
 
                 } catch (err) {
                     if (err instanceof commonUtils.ExecCmdError) {
                         logger.info(`Error extracting package. stdout: ${err.stdout}, stderr: ${err.stderr}`);
                     }
+                    // a failed upload leaves no sandbox behind (FLAG 0-7); after the rename it is already gone
+                    await fs.rm(sandboxPath, { recursive: true, force: true }).catch((rmErr) => {
+                        logger.error(`Error removing upload sandbox ${sandboxPath}: ${rmErr}`);
+                    });
                     throw err;
                 }
 
             }
             let retObj = {
                 status: Common.STATUS_OK,
-                message: "Uploaded"
+                message: "Uploaded",
+                id: uploadedIds[0]
             };
             res.send(retObj);
         } catch (err) {
@@ -1146,7 +1206,7 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
             if (id != packageId) {
                 throw new Error(`Uploaded id (${packageId}) is not the same as plugin id (${id})!`);
             }
-            await updatePlugin.deinit(false);
+            // the running plugin is stopped by upload() after the new package is validated (FLAG 0-8)
         } else if (Plugin.plugins[packageId]) {
             throw new Error(`Plugin with the same id (${packageId}) is already loaded!`);
         }
