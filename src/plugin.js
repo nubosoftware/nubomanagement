@@ -10,6 +10,8 @@ const express = require('express');
 const commonUtils = require('./commonUtils.js');
 const originalRequire = require("../scripts/originalRequire");
 const eventLog = require('./eventLog.js');
+const StaticOwner = require('./staticOwner.js');
+const AdminPagesStore = require('./adminPagesStore.js');
 
 // Body parser middleware for plugin routes - ensures JSON body is parsed
 // even when plugin routes are registered dynamically after global middleware
@@ -34,6 +36,14 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
 
     static pluginsLoaded = false;
     static plugins = {};
+    /**
+     * uploaded plugins whose init message has not run yet in this process: id -> listing stub with adminPages pending
+     * and its time (at). Shared with the other workers through AdminPagesStore (plugin_pendingUploads); a stub older
+     * than AdminPagesStore.PENDING_TTL_MS is dropped.
+     */
+    static pendingUploads = new Map();
+    /** a plain (unscoped) npm package name: the plugin id is a folder name in the static folders */
+    static PLAIN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._~-]*$/;
     static pluginsFolder;
     static coreModule;
     static publicServers = []; // list of public servers that are available to the plugins
@@ -51,6 +61,45 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
     status;
     error = "";
     staticPlugIns = [];
+    /**
+     * Status of the plugin's pages for the new admin console (GET api/plugins, api/plugins/<id>).
+     *
+     * Where it lives: computed by the process that owns the static folders (staticOwner.js) and recorded in Redis
+     * (adminPagesStore.js, key plugin_adminPages_<id>), so every REST worker reports the same value; pending is
+     * recorded by whichever worker takes the activate / upload request. GET reads the shared record first and falls
+     * back to this process's own value (effectiveAdminPages). The owner rewrites every plugin's record at its startup.
+     *
+     * States:
+     * - pending: transient. Set (and recorded, awaited) by the activate (POST api/plugins/<id> {active:true}) and
+     *   upload (PUT api/plugins) handlers before they send the async "init"; a newly uploaded plugin is listed as a
+     *   stub with this status until the process has run its init. Becomes one of the states below when the owner's
+     *   init runs. Expires: a pending older than 10 min (init message lost) reads as none.
+     * - building: transient. The plugin's v2 copy is queued, being checked, or waiting for (or in) an admin-next
+     *   build — also when its copy is already up to date but a build of the folder is queued or running.
+     * - ok: final. The plugin's current v2 copy is in the admin-next build that is being served.
+     * - buildFailed: final. message = the reason (last 20 relevant lines): the plugin's check:plugin output, its own
+     *   build error (found by rebuilding without it), "... timed out after N min", or — when admin-next fails to
+     *   build with no plugin to blame (core error) — that build's error, for every plugin whose copy is in it.
+     * - needsMigration: final. Only old (Vue 2, no nubo-admin-plugin.json apiVersion 2) admin pages; they go to
+     *   the old admin.
+     * - none: final. No admin entry; the plugin is inactive (not known while inactive: inactive plugins are not
+     *   routed), failed to initialize, or has apiVersion 2 pages while Settings adminNext is off, or was turned on
+     *   after management started (message says so: restart needed).
+     *
+     * Init failure at boot: a plugin whose init throws at boot has no static entries, so the startup set-up
+     * (initStaticPluginsAfterRestServerStart) treats its copies in both admin folders as stale: they are removed (the
+     * old admin is rebuilt) and its pages are gone until its next successful init copies them back. A failed re-init
+     * at runtime does not touch the copies and keeps the last status.
+     *
+     * Transitions: (any) --activate/upload--> pending --init--> building | needsMigration | none;
+     * building --queue done--> ok | buildFailed; (any) --deactivate/delete (init of an inactive plugin)--> none.
+     * A re-init of an active plugin (configuration save, re-upload) keeps the last status until init sets
+     * building. Clients poll while status is pending or building.
+     * @type {{status: 'none'|'pending'|'building'|'ok'|'needsMigration'|'buildFailed', message?: string}}
+     */
+    adminPages = { status: 'none' };
+    adminPagesAt = 0; // when adminPages was set (a pending older than AdminPagesStore.PENDING_TTL_MS reads as none)
+    adminPagesDone = null; // promise that settles when the admin pages status is final
     pluginInitResponse;
     publicRoutes = [];
     sessionType = undefined;
@@ -113,7 +162,7 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
             }
             logger.info(`Updating plugin folder`);
             // check if path exist and delete it
-            if (Plugin.fileExists(this.pluginFolderPath)) {
+            if (await Plugin.fileExists(this.pluginFolderPath)) {
                 // delete existing path
                 await fs.rm(this.pluginFolderPath,{recursive: true});
             }
@@ -244,12 +293,11 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
             }, Plugin.getCoreModule());
             this.pluginInitResponse =  this.pluginModule.init(core,this.configuration);
             logger.info(`Plugin initialized!`);
+            // always: a version without (admin) static folders must still remove the copies of an older version
+            this.staticPlugIns = (this.pluginInitResponse && this.pluginInitResponse.staticFoldersPlugins) || [];
+            await this.initStaticPlugins();
             if (this.pluginInitResponse) {
                 this.addPublicServerHandlers();
-                if (this.pluginInitResponse.staticFoldersPlugins) {
-                    this.staticPlugIns = this.pluginInitResponse.staticFoldersPlugins;
-                    await this.initStaticPlugins();
-                }
                 this.addTriggers();
                 if (this.pluginInitResponse.sessionType) {
                     this.sessionType = this.pluginInitResponse.sessionType;
@@ -264,7 +312,48 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
             this.status = Plugin.PLUGIN_STATUS_ERROR;
             this.error = `Error initializing plugin: ${err}`;
             logger.error(`Error initializing plugin. id: ${this.id}, err: ${err}`,err);
+        } finally {
+            // inactive, failed before its static folders, or not the rest server: pending is never left behind
+            if (this.adminPages && this.adminPages.status === 'pending') {
+                this.adminPages = { status: 'none' };
+            }
+            if (!this.staticPluginsInitialized && StaticOwner.isOwner()) {
+                // the owner settles the shared record too (another worker may have recorded pending)
+                await this.setAdminPages(this.adminPages, true);
+            }
         }
+    }
+
+    /**
+     * Set the admin pages status in this process and, with share, record it for every worker (AdminPagesStore):
+     * the static folders owner shares every status it computes; a REST handler shares the pending it sets.
+     * Never rejects.
+     * @param {{status: string, message?: string}} value
+     * @param {boolean} [share]
+     */
+    setAdminPages(value, share = false) {
+        this.adminPages = value;
+        this.adminPagesAt = Date.now();
+        if (share) {
+            return AdminPagesStore.set(this.id, value);
+        }
+        return Promise.resolve();
+    }
+
+    /**
+     * The admin pages status GET reports: the shared record when there is one, else this process's own value (a
+     * pending older than PENDING_TTL_MS reads as none)
+     * @param {object|null} shared - AdminPagesStore record
+     */
+    effectiveAdminPages(shared) {
+        if (shared) {
+            return shared;
+        }
+        const local = this.adminPages || { status: 'none' };
+        if (local.status === 'pending' && this.adminPagesAt && Date.now() - this.adminPagesAt > AdminPagesStore.PENDING_TTL_MS) {
+            return { status: 'none' };
+        }
+        return local;
     }
 
     async deinit(removeStaticPlugins) {
@@ -303,7 +392,10 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
     }
 
     /**
-     * Initialize static folders plugins available in the plugin
+     * Initialize static folders plugins available in the plugin.
+     * Routes each entry (admin entries by their nubo-admin-plugin.json), sets adminPages right away
+     * (building / needsMigration / none) and records the final status when the copies and builds finish
+     * (adminPagesDone). Builds are not awaited here: they can take minutes.
      */
     async initStaticPlugins() {
         try {
@@ -315,15 +407,75 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                 // logger.info(`initStaticPlugins. Not initializing static plugins in non restserver process`);
                 return;
             }
-            const Static = require('./staticFolders');
-            for (const staticPlugIn of this.staticPlugIns) {
-                let staticFolder = staticPlugIn.staticFolder;
-                let pluginName = this.id;
-                let srcPath = path.join(path.dirname(this.moduleJS),staticPlugIn.path);
-                Static.addPluginToStaticFolder(staticFolder,srcPath,pluginName); // do not wait for this
+            if (!StaticOwner.isOwner()) {
+                // another REST worker owns the static folders: it gets the same init message and does the work
+                return;
             }
+            this.staticPluginsInitialized = true;
+            const Static = require('./staticFolders');
+            const entries = [];
+            const targets = new Set();
+            for (const staticPlugIn of this.staticPlugIns) {
+                const srcPath = path.join(path.dirname(this.moduleJS),staticPlugIn.path);
+                const route = await Static.routeStaticPlugin(staticPlugIn.staticFolder, srcPath, this.id);
+                if (route.folder) {
+                    // one copy per folder (src/plugins/<id>): two entries routed to one folder would race on it
+                    if (targets.has(route.folder)) {
+                        logger.warn(`plugin ${this.id}: static entry ${staticPlugIn.path} ignored: an earlier entry already goes to static folder ${route.folder} (the first one is used)`);
+                        continue;
+                    }
+                    targets.add(route.folder);
+                }
+                entries.push({ staticFolder: staticPlugIn.staticFolder, srcPath, route });
+            }
+            const v2 = entries.find((e) => e.route.admin && e.route.apiVersion >= 2);
+            const hasV1 = entries.some((e) => e.route.admin && e.route.apiVersion < 2);
+            if (v2) {
+                await this.setAdminPages(v2.route.folder ? { status: 'building' } :
+                    { status: 'none', message: v2.route.message || 'The new admin console is off (Settings adminNext)' }, true);
+            } else {
+                await this.setAdminPages({ status: hasV1 ? 'needsMigration' : 'none' }, true);
+            }
+            // a copy left in an admin folder this plugin no longer routes to (upgraded from v1 to v2 only, or to a
+            // version without admin entries or without staticFoldersPlugins): removed (cheap when there is none)
+            const stale = [];
+            for (const dist of [Static.OLD_ADMIN, Static.ADMIN_NEXT]) {
+                if (!entries.some((e) => e.route.admin && e.route.folder === dist)) {
+                    stale.push(dist);
+                }
+            }
+            const adds = entries.map((e) => Static.addPluginToStaticFolder(e.staticFolder, e.srcPath, this.id, e.route));
+            this.adminPagesDone = Promise.all([Promise.all(adds), Static.removePluginFromFolders(stale, this.id)])
+                .then(([results]) => {
+                    const v2Index = v2 ? entries.indexOf(v2) : -1;
+                    if (v2Index >= 0 && v2.route.folder) {
+                        const r = results[v2Index];
+                        logger.info(`plugin ${this.id}: admin pages status: ${r.ok ? 'ok' : 'buildFailed'}`);
+                        return this.setAdminPages(r.ok ? { status: 'ok' } : { status: 'buildFailed', message: r.message || 'Build failed' }, true);
+                    }
+                })
+                .catch((err) => {
+                    logger.error(`initStaticPlugins Error. id: ${this.id}, err: ${err}`,err);
+                });
         } catch (err) {
             logger.error(`initStaticPlugins Error. id: ${this.id}, err: ${err}`,err);
+        }
+    }
+
+    /**
+     * Rest server only: set up the static (admin) folders of the plugins that were initialised before
+     * Common.isRestServer was set. At boot, plugins load (and call initStaticPlugins) before restserver's main function
+     * marks the process, so without this their admin pages were only set up after a later activate (SysAid 13821 M5).
+     * A plugin still initialising calls initStaticPlugins itself once it gets there.
+     * Only the static folders owner does anything (initStaticPlugins); it records every plugin's status, which
+     * replaces whatever a previous run left in the shared store. Inactive plugins and plugins whose init failed get
+     * an empty entry list: their copies are removed (see adminPages: init failure at boot).
+     */
+    static async initStaticPluginsAfterRestServerStart() {
+        for (const plugin of Object.values(Plugin.plugins)) {
+            if (Array.isArray(plugin.staticPlugIns) && !plugin.staticPluginsInitialized) {
+                await plugin.initStaticPlugins();
+            }
         }
     }
 
@@ -336,13 +488,18 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
             if (Common.isDaemonProcess) {
                 return;
             }
-            const Static = require('./staticFolders');
-            for (const staticPlugIn of this.staticPlugIns) {
-                let staticFolder = staticPlugIn.staticFolder;
-                let pluginName = this.id;
-                Static.removePluginFromStaticFolder(staticFolder,pluginName); // do not wait for this
+            const owner = StaticOwner.isOwner();
+            if (owner) {
+                // other workers leave the folders to the owner (it gets the same init / delete message)
+                const Static = require('./staticFolders');
+                // "admin" covers both admin apps (the manifest decided where the copy went); a plugin may declare it twice
+                const folders = new Set(this.staticPlugIns.map((staticPlugIn) => staticPlugIn.staticFolder));
+                for (const staticFolder of folders) {
+                    Static.removePluginFromStaticFolder(staticFolder,this.id); // do not wait for this
+                }
             }
             this.staticPlugIns = [];
+            await this.setAdminPages({ status: 'none' }, owner);
 
         } catch (err) {
             logger.error(`removeStaticPlugins Error. id: ${this.id}, err: ${err}`,err);
@@ -595,14 +752,24 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                 const oldPlugin = Plugin.plugins[msg.pluginId];
                 if (msg.command == "init") {
                     // load the plugin from db
-                    let dbItem = await Common.db.Plugins.findOne({
-                        attributes: ['id','version','name','description','active','packagehash','configuration'],
-                        where: {
-                            id: msg.pluginId
-                        },
-                    });
+                    let dbItem;
+                    try {
+                        dbItem = await Common.db.Plugins.findOne({
+                            attributes: ['id','version','name','description','active','packagehash','configuration'],
+                            where: {
+                                id: msg.pluginId
+                            },
+                        });
+                    } finally {
+                        // this process knows the plugin from here on (or never will): its upload stub goes
+                        Plugin.pendingUploads.delete(msg.pluginId);
+                    }
                     if (!dbItem) {
                         logger.error(`handleMessage. Plugin not found: ${msg.pluginId}`);
+                        if (!oldPlugin) {
+                            // an upload that left no DB row: no worker lists it
+                            await AdminPagesStore.remove(msg.pluginId);
+                        }
                         return;
                     }
                     if (oldPlugin) {
@@ -614,6 +781,11 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                         logger.info(`handleMessage. New plugin: ${msg.pluginId}`);
                     }
                     let plugin = new Plugin(dbItem);
+                    if (oldPlugin && dbItem.active == 1) {
+                        // keep showing the last admin pages status until init recomputes it
+                        plugin.adminPages = oldPlugin.adminPages;
+                        plugin.adminPagesAt = oldPlugin.adminPagesAt;
+                    }
                     // initialize plugin
                     await plugin.init();
                 } else if (msg.command == "delete") {
@@ -623,6 +795,10 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                             await oldPlugin.deinit(true);
                         }
                         delete Plugin.plugins[msg.pluginId];
+                    }
+                    if (StaticOwner.isOwner()) {
+                        // after the owner's own "none": nothing is left in the shared store
+                        await AdminPagesStore.remove(msg.pluginId);
                     }
                 } else if (msg.command == "pluginMessage") {
                     if (oldPlugin) {
@@ -646,7 +822,8 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
     }
 
     /**
-     * Send message to all processes that handle plugins
+     * Send message to all processes that handle plugins: published on the Redis "plugin" channel, which every
+     * process subscribes to (loadFromDB), the sender and the static folders owner included
      * @param {*} msg
      */
     static sendMessage(msg) {
@@ -694,9 +871,16 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
         }
         try {
             let results = [];
+            const stubs = await Plugin.listPendingUploads();
+            const shared = await AdminPagesStore.getMany([...Object.keys(Plugin.plugins), ...stubs.keys()]);
             for (const id in Plugin.plugins) {
                 const plugin = Plugin.plugins[id];
-                results.push(_.pick(plugin,"id","version","name","description","active","status","error"));
+                const item = _.pick(plugin,"id","version","name","description","active","status","error");
+                item.adminPages = plugin.effectiveAdminPages(shared.get(id));
+                results.push(item);
+            }
+            for (const [id, stub] of stubs) {
+                results.push(Object.assign(_.omit(stub, "at"), { adminPages: shared.get(id) || stub.adminPages }));
             }
             // logger.info(`getAll. results: ${JSON.stringify(results,null,2)}`);
             res.send({
@@ -714,6 +898,29 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
     }
 
     /**
+     * Upload stubs (this process's and the shared ones, younger than PENDING_TTL_MS) of plugins this process does
+     * not know yet
+     * @returns {Promise<Map<string, object>>} id -> stub (with "at")
+     */
+    static async listPendingUploads() {
+        const out = new Map();
+        const now = Date.now();
+        for (const [id, stub] of Plugin.pendingUploads) {
+            if (!(now - stub.at <= AdminPagesStore.PENDING_TTL_MS)) {
+                Plugin.pendingUploads.delete(id);
+            } else if (!Plugin.plugins[id]) {
+                out.set(id, stub);
+            }
+        }
+        for (const stub of await AdminPagesStore.pendingUploads()) {
+            if (!Plugin.plugins[stub.id] && !out.has(stub.id)) {
+                out.set(stub.id, stub);
+            }
+        }
+        return out;
+    }
+
+    /**
      * get plugin details
      * @param {*} id
      * @param {*} req
@@ -726,9 +933,24 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
         try {
             const plugin = Plugin.plugins[id];
             if (!plugin) {
+                const stub = (await Plugin.listPendingUploads()).get(id);
+                if (stub) {
+                    // just uploaded, its init has not run here yet
+                    const shared = await AdminPagesStore.get(id);
+                    res.send({
+                        status: Common.STATUS_OK,
+                        message: "Request was fulfilled",
+                        plugin: Object.assign({ configuration: {}, confDescriptions: [] }, _.omit(stub, "at"),
+                            { adminPages: shared || stub.adminPages })
+                    });
+                    return;
+                }
+            }
+            if (!plugin) {
                 throw new Error(`Plugin not found: ${id}`);
             }
             let pluginRes = _.pick(plugin,"id","version","name","description","active","status","error","configuration","confDescriptions")
+            pluginRes.adminPages = plugin.effectiveAdminPages(await AdminPagesStore.get(id));
             
             // Filter secret values in configuration for API response
             if (pluginRes.configuration && pluginRes.confDescriptions) {
@@ -782,6 +1004,7 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                     id : id,
                 }
             });
+            await AdminPagesStore.remove(id);
             Plugin.sendMessage({command: "delete", pluginId: id});
             // delete Plugin.plugins[id];
             logger.info(`Plugin deleted: ${id}`);
@@ -820,7 +1043,8 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
             if (!plugin) {
                 throw new Error(`Plugin not found: ${id}`);
             }
-            if (req.params.active === undefined) {
+            // active is optional: a body with only configuration saves the configuration (C14)
+            if (req.params.active === undefined && req.params.configuration === undefined) {
                 throw new Error(`Update. Invalid parameter`);
             }
             if (req.params.configuration) {
@@ -899,7 +1123,7 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                     }
                     
                     plugin.dbItem.configuration = JSON.stringify(encryptedConf);
-                    logger.info(`Plugin configuration changed: ${plugin.dbItem.configuration}}`);
+                    logger.info(`Plugin ${plugin.id} configuration changed. keys: ${Object.keys(newConf).join(", ")}`);
                     await plugin.dbItem.save();
                     // if (plugin.active) {
                         logger.info(`Plugin configuration changed. Restarting plugin`);
@@ -909,11 +1133,15 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                     // }
                 }
             }
-            if (req.params.active && !plugin.active) {
+            if (req.params.active === undefined) {
+                // configuration-only save: leave the active state alone
+            } else if (req.params.active && !plugin.active) {
                 plugin.active = true;
                 plugin.dbItem.active = 1;
                 //await plugin.init();
                 await plugin.dbItem.save();
+                // recorded before the async init, so the Plugins page polls on any worker (see adminPages)
+                await plugin.setAdminPages({ status: 'pending' }, true);
                 Plugin.sendMessage({command: "init", pluginId: id});
                 eventLog.logAdminEvent(req && req.nubodata && req.nubodata.adminLogin,
                     eventLog.EV_CONST.EV_PLUGIN_START, null, null,
@@ -940,7 +1168,7 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                 message: "Request was fulfilled",
             });
         } catch (err) {
-            logger.error(`Error delete plugin: ${err}`,err);
+            logger.error(`Error update plugin: ${err}`,err);
             res.send({
                 status: Common.STATUS_ERROR,
                 message: "Internal error"
@@ -988,6 +1216,7 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
             }
             logger.info("Upload plugin: "+JSON.stringify(files,null,2));
             var fkeys = Object.keys(files);
+            const uploadedIds = [];
             for (const fkey of fkeys) {
                 const file = files[fkey];
                 let sandboxPath = await Plugin.createUploadSandbox();
@@ -1002,6 +1231,10 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
 
                     let mainPackage = await Plugin.buildPluginFolder(sandboxPath,packagePath,updatePlugin,id);
                     let packageId = mainPackage.name;
+                    if (typeof packageId !== 'string' || !Plugin.PLAIN_ID_RE.test(packageId)) {
+                        // the id names the plugin's folders (plugin_<id>, src/plugins/<id>): no @scope/, no path
+                        throw new Error(`plugin id must be a plain npm name (no @scope/ or path): ${packageId}`);
+                    }
 
                     // validate package
                     let moduleJS = path.join(sandboxPath,mainPackage.main);
@@ -1031,6 +1264,10 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                     }
 
                     logger.info(`Plugin module validated!`);
+                    if (updatePlugin) {
+                        // stop the running plugin only now that the new package is valid (FLAG 0-8)
+                        await updatePlugin.deinit(false);
+                    }
                     // rename sandbox folder to plugin folder
                     let pluginFolderName = `plugin_${packageId}`;
                     let pluginFolderPath = path.join(Plugin.pluginsFolder,pluginFolderName);
@@ -1081,21 +1318,41 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                             `Installed plugin ${mainPackage.name} version ${mainPackage.version} (id: ${packageId})`,
                             eventLog.EV_CONST.INFO);
                     }
+                    // recorded before the async init, so the Plugins page polls on any worker (see adminPages)
+                    if (Plugin.plugins[packageId]) {
+                        await Plugin.plugins[packageId].setAdminPages({ status: 'pending' }, true);
+                    } else {
+                        const stub = {
+                            id: packageId, version: mainPackage.version, name: mainPackage.name,
+                            // the plugins table's active defaults to 1: a new upload is initialised (active) at once
+                            description: mainPackage.description, active: true,
+                            status: Plugin.PLUGIN_STATUS_NOT_ACTIVE, error: "", adminPages: { status: 'pending' }
+                        };
+                        Plugin.pendingUploads.set(packageId, Object.assign({ at: Date.now() }, stub));
+                        await AdminPagesStore.addPendingUpload(stub);
+                        await AdminPagesStore.set(packageId, { status: 'pending' });
+                    }
                     // send init message to plugin managers
                     Plugin.sendMessage({command: "init", pluginId: packageId});
                     //Common.redisClient.publish("plugin", `init:${packageId}`);
+                    uploadedIds.push(packageId);
 
                 } catch (err) {
                     if (err instanceof commonUtils.ExecCmdError) {
                         logger.info(`Error extracting package. stdout: ${err.stdout}, stderr: ${err.stderr}`);
                     }
+                    // a failed upload leaves no sandbox behind (FLAG 0-7); after the rename it is already gone
+                    await fs.rm(sandboxPath, { recursive: true, force: true }).catch((rmErr) => {
+                        logger.error(`Error removing upload sandbox ${sandboxPath}: ${rmErr}`);
+                    });
                     throw err;
                 }
 
             }
             let retObj = {
                 status: Common.STATUS_OK,
-                message: "Uploaded"
+                message: "Uploaded",
+                id: uploadedIds[0]
             };
             res.send(retObj);
         } catch (err) {
@@ -1146,7 +1403,7 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
             if (id != packageId) {
                 throw new Error(`Uploaded id (${packageId}) is not the same as plugin id (${id})!`);
             }
-            await updatePlugin.deinit(false);
+            // the running plugin is stopped by upload() after the new package is validated (FLAG 0-8)
         } else if (Plugin.plugins[packageId]) {
             throw new Error(`Plugin with the same id (${packageId}) is already loaded!`);
         }

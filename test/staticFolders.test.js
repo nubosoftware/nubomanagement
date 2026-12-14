@@ -6,13 +6,20 @@
  * Run with:  node --test --test-force-exit test/staticFolders.test.js
  */
 
-const { test } = require("node:test");
+const { test, before } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const Common = require("../src/common.js");
 const Static = require("../src/staticFolders.js");
+
+// requiring common.js starts its settings loader in the background (no Settings.json here): let it fail quietly
+// before the tests run, instead of throwing from fs.watchFile(undefined) in the middle of them (flaky before)
+before(async () => {
+    Common.fs.watchFile = () => {};
+    await Common.initPromise.catch(() => {});
+});
 
 function tmpTree(files) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "static-test-"));

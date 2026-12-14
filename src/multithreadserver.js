@@ -18,6 +18,25 @@ var numOfWorkers = 1;
 var serverAtExitProcess = false;
 var workers = {};
 var daemon_proc;
+// id of the worker that owns the static folders (staticOwner.js): it was forked with NUBO_STATIC_OWNER=1
+var staticOwnerWorkerId = null;
+
+/**
+ * Fork a REST worker. The owner of the static folders (builds, plugin copies) gets NUBO_STATIC_OWNER=1; there is one
+ * at a time: the first worker, then the worker forked in place of an owner that exited (forked only after that exit).
+ */
+function forkWorker(staticOwner) {
+    var StaticOwner = require('./staticOwner.js');
+    var env = {};
+    env[StaticOwner.ENV] = staticOwner ? '1' : '0';
+    var worker = cluster.fork(env);
+    if (staticOwner) {
+        staticOwnerWorkerId = worker.id;
+        logger.info('worker ' + worker.id + ' owns the static folders');
+    }
+    workers[worker.id] = worker;
+    return worker;
+}
 
 Common.loadCallback = function(err, firstTimeLoad) {
     if (!firstTimeLoad) // execute the following code only in the first time
@@ -56,7 +75,7 @@ Common.loadCallback = function(err, firstTimeLoad) {
         }
         // Fork workers.
         for (var i = 0; i < NumOfTreads; i++) {
-            var worker = cluster.fork();
+            var worker = forkWorker(i === 0);
             worker.on('exit', function(code, signal) {
                 numOfWorkers--;
                 logger.info('worker ' + this.process.pid + ' died');
@@ -64,12 +83,16 @@ Common.loadCallback = function(err, firstTimeLoad) {
                     Common.quit();
                 }
             });
-            workers[worker.id] = worker;
         }
 
         cluster.on('exit', function(worker, code, signal) {
+            var wasStaticOwner = worker.id === staticOwnerWorkerId;
+            if (wasStaticOwner) {
+                staticOwnerWorkerId = null;
+            }
             if (worker.suicide !== true) {
-                var newWorker = cluster.fork();
+                // the replacement of the static folders owner owns them in its place
+                var newWorker = forkWorker(wasStaticOwner);
                 newWorker.on('exit', function(code, signal) {
                     numOfWorkers--;
                     logger.info('worker ' + this.process.pid + ' died');
@@ -81,7 +104,8 @@ Common.loadCallback = function(err, firstTimeLoad) {
                 });
 
                 delete workers[worker.id];
-                workers[newWorker.id] = newWorker;
+            } else if (wasStaticOwner) {
+                logger.warn('worker ' + worker.id + ' (static folders owner) exited and is not replaced: no worker builds the static folders');
             }
         });
 

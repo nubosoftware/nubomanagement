@@ -76,11 +76,18 @@ var mainFunction = function(err, firstTimeLoad, partOfCluster) {
 
 
 
-    if (!firstTimeLoad)// execute the following code only in the first time
+    if (!firstTimeLoad) { // execute the following code only in the first time
+        // Settings reloaded: admin-next is set up only at startup (warns once when adminNext was turned on)
+        require('./staticFolders').adminNextTurnedOnAtRuntime();
         return;
+    }
 
     Common.isRestServer = true;
     logger.info("Starting Rest Server");
+    // plugins loaded before this point skipped their static (admin) folders: set them up now
+    require('./plugin.js').initStaticPluginsAfterRestServerStart().catch((err) => {
+        logger.error(`initStaticPluginsAfterRestServerStart: ${err}`, err);
+    });
 
     var readCerts = function(obj, callback) {
         if(!obj) {
