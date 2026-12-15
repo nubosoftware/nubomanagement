@@ -70,8 +70,9 @@ RUN apt install -y build-essential git
 # prepare the mobile/enterprise packages link
 RUN ./scripts/attachEnterpriseMobileModule.sh
 
-# prepare the static-src folder
-RUN ./scripts/prepareStaticSrc.sh
+# prepare the static-src folder (NUBO_ADMIN_REF: nubo-admin branch or tag to clone; a new value rebuilds from here)
+ARG NUBO_ADMIN_REF=main
+RUN NUBO_ADMIN_REF="${NUBO_ADMIN_REF}" ./scripts/prepareStaticSrc.sh
 
 # remove build-essntial
 RUN apt-get --purge autoremove -y build-essential git
@@ -79,7 +80,8 @@ RUN apt-get --purge autoremove -y build-essential git
 # build the dist folder
 RUN npm run build
 
-# delete the sources
+# delete the sources (dev: --build-arg dev=TRUE keeps them)
+ARG dev
 RUN if [[ -z "$dev" ]] ; then rm -rf src webpack.config.js nubo-management-enterprise/src nubo-management-mobile/src ; else echo "Development build - not deleting sources" ; fi
 #RUN rm -rf src webpack.config.js nubo-management-enterprise/src nubo-management-mobile/src
 
