@@ -8,6 +8,7 @@ const fsp = fs.promises;
 const Sequelize = require('sequelize');
 const Op = Sequelize.Op;
 const { request } = require('http');
+const RecordingVideoToken = require('../recordingVideoToken.js');
 
 /**
  * Get list of recordings
@@ -242,6 +243,129 @@ async function prepareVideoFile(req, res, session_id, start_time_str) {
 }
 
 /**
+ * Parse a Range header against a file size (one byte range; "bytes=a-b", "bytes=a-", "bytes=-n").
+ * @param {string|undefined} header
+ * @param {number} size
+ * @returns {null|{start: number, end: number}|'unsatisfiable'} null: no usable Range header (send the whole file)
+ */
+function parseRange(header, size) {
+    if (typeof header !== 'string') {
+        return null;
+    }
+    const m = /^\s*bytes=(\d*)-(\d*)\s*$/.exec(header);
+    if (!m || (m[1] === '' && m[2] === '')) {
+        return null; // not one byte range: ignored (RFC 9110 lets a server send 200)
+    }
+    let start;
+    let end;
+    if (m[1] === '') {
+        // suffix: the last n bytes
+        const n = parseInt(m[2], 10);
+        if (n === 0 || size === 0) {
+            return 'unsatisfiable';
+        }
+        start = Math.max(size - n, 0);
+        end = size - 1;
+    } else {
+        start = parseInt(m[1], 10);
+        end = m[2] === '' ? size - 1 : Math.min(parseInt(m[2], 10), size - 1);
+        if (start >= size || start > end) {
+            return 'unsatisfiable';
+        }
+    }
+    return { start, end };
+}
+
+/**
+ * Stream a recording's mp4 to the player: 206 for a satisfiable Range (Content-Range, Accept-Ranges), 416 for one
+ * out of the file's bounds, else 200 with Accept-Ranges. download: 200 as an attachment.
+ */
+function sendVideoFile(req, res, mp4FilePath, fileSize, download) {
+    if (download) {
+        logger.info(`Download video`);
+        const head = {
+            'Content-Length': fileSize,
+            'Content-Type': 'video/mp4',
+            'Content-disposition': `attachment; filename=user_recording.mp4`
+        }
+        logger.info(`Sending full size file: $${fileSize} bytes.`);
+        res.writeHead(200, head);
+        fs.createReadStream(mp4FilePath).pipe(res);
+        return;
+    }
+    const range = parseRange(req.headers.range, fileSize);
+    if (range === 'unsatisfiable') {
+        res.writeHead(416, {
+            'Content-Range': `bytes */${fileSize}`,
+            'Accept-Ranges': 'bytes',
+            'Content-Type': 'text/plain',
+        });
+        res.end("416 Range Not Satisfiable\n");
+        return;
+    }
+    if (range) {
+        const { start, end } = range;
+        const chunksize = (end - start) + 1
+        const file = fs.createReadStream(mp4FilePath, { start, end })
+        const head = {
+            'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+            'Accept-Ranges': 'bytes',
+            'Content-Length': chunksize,
+            'Content-Type': 'video/mp4',
+        }
+        //logger.info(`Sending partial file with the following headers: ${JSON.stringify(head,null,2)}`);
+        res.writeHead(206, head);
+        file.pipe(res);
+    } else {
+        const head = {
+            'Content-Length': fileSize,
+            'Accept-Ranges': 'bytes',
+            'Content-Type': 'video/mp4',
+        }
+        //logger.info(`Sending full size file: $${fileSize} bytes.`);
+        res.writeHead(200, head)
+        fs.createReadStream(mp4FilePath).pipe(res);
+    }
+}
+
+/**
+ * The recording row of an org's session recording, or null
+ */
+async function findRecording(maindomain, session_id, start_time_str) {
+    const start_time = new Date(start_time_str);
+    if (!maindomain || !session_id || isNaN(start_time.getTime())) {
+        return null;
+    }
+    return await Common.db.SessionRecordings.findOne({
+        where: {
+            maindomain,
+            session_id,
+            start_time
+        },
+    });
+}
+
+/**
+ * Path and size of a recording's mp4 (throws when the file is missing)
+ */
+async function videoFile(item) {
+    const mp4FilePath = Common.path.join(Common.recording_path, `${item.file_name}.mp4`);
+    try {
+        const stats = await fsp.stat(mp4FilePath);
+        return { mp4FilePath, fileSize: stats.size };
+    } catch (e) {
+        throw new Error(`Recording file does found: ${e}`);
+    }
+}
+
+function send404(res) {
+    res.writeHead(404, {
+        "Content-Type": "text/plain"
+    });
+    res.end("404 Not found\n");
+}
+
+/**
  * Send the video file to video player
  * @param {*} req
  * @param {*} res
@@ -260,79 +384,81 @@ async function getVideo(req, res, session_id, start_time_str) {
             return;
         }
         const maindomain = adminLogin.loginParams.mainDomain;
-        //const session_id = req.params.session_id;
-        const start_time = new Date(start_time_str);
-        let where = {
-            maindomain,
-            session_id,
-            start_time
+        const item = await findRecording(maindomain, session_id, start_time_str);
+        if (!item) {
+            throw new Error('Recording not found');
         }
-        let item = await Common.db.SessionRecordings.findOne({
-            where,
-        });
-
-        // look for the video file
-        let fileSize;
-        let mp4FilePath = Common.path.join(Common.recording_path, `${item.file_name}.mp4`);
-        try {
-            const stats = await fsp.stat(mp4FilePath);
-            fileSize = stats.size;
-        } catch (e) {
-            throw new Error(`Recording file does found: ${e}`);
-        }
-        if (req.params.download) {
-            logger.info(`Download video`);
-            const head = {
-                'Content-Length': fileSize,
-                'Content-Type': 'video/mp4',
-                'Content-disposition': `attachment; filename=user_recording.mp4`
-            }
-            logger.info(`Sending full size file: $${fileSize} bytes.`);
-            res.writeHead(200, head);
-            fs.createReadStream(mp4FilePath).pipe(res);
-            return;
-        }
-        const range = req.headers.range;
-        if (range) {
-            const parts = range.replace(/bytes=/, "").split("-")
-            const start = parseInt(parts[0], 10)
-            const end = parts[1]
-                ? parseInt(parts[1], 10)
-                : fileSize - 1
-            const chunksize = (end - start) + 1
-            const file = fs.createReadStream(mp4FilePath, { start, end })
-            const head = {
-                'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-                'Accept-Ranges': 'bytes',
-                'Content-Length': chunksize,
-                'Content-Type': 'video/mp4',
-            }
-            //logger.info(`Sending partial file with the following headers: ${JSON.stringify(head,null,2)}`);
-            res.writeHead(206, head);
-            file.pipe(res);
-        } else {
-            const head = {
-                'Content-Length': fileSize,
-                'Accept-Ranges': 'bytes',
-                'Content-Type': 'video/mp4',
-            }
-            //logger.info(`Sending full size file: $${fileSize} bytes.`);
-            res.writeHead(200, head)
-            /*let buff = await fsp.readFile(mp4FilePath);
-            logger.info(`Size: $${buff.byteLength} bytes.`);
-            res.write(buff);
-            res.end();*/
-            fs.createReadStream(mp4FilePath).pipe(res);
-        }
-
+        const { mp4FilePath, fileSize } = await videoFile(item);
+        sendVideoFile(req, res, mp4FilePath, fileSize, !!req.params.download);
     } catch (err) {
         logger.error("getVideo: " + err, err);
-        res.writeHead(404, {
-            "Content-Type": "text/plain"
-        });
-        res.end("404 Not found\n");
+        send404(res);
         return;
+    }
+}
 
+/**
+ * GET api/recordings/<session>/<start>?videoUrl=Y (admin, same permission as getVideo): a signed, short-lived URL
+ * of the recording's video that the player loads without the Authorization header (recordingVideoToken.js).
+ * Replies {status: 1, url, expiresAt (ms epoch)} or {status: 0, message}.
+ */
+async function getVideoUrl(req, res, session_id, start_time_str) {
+    try {
+        const adminLogin = req.nubodata.adminLogin;
+        if (!adminLogin) {
+            res.writeHead(403, {
+                "Content-Type": "text/plain"
+            });
+            res.end("403 Forbidden\n");
+            return;
+        }
+        const maindomain = adminLogin.loginParams.mainDomain;
+        const item = await findRecording(maindomain, session_id, start_time_str);
+        if (!item) {
+            res.send({
+                status: 0,
+                message: "Recording not found"
+            });
+            return;
+        }
+        const { url, expiresAt } = await RecordingVideoToken.issue(maindomain, session_id, String(start_time_str));
+        res.send({
+            status: 1,
+            url,
+            expiresAt
+        });
+    } catch (err) {
+        logger.error("getVideoUrl: " + err, err);
+        res.send({
+            status: 0,
+            message: "Internal error"
+        });
+    }
+}
+
+/**
+ * GET /api/recordingVideo/<token>: the video of the recording the token names (no admin login; the token is the
+ * permission). Bad or expired token: 403. Serves like getVideo (200 / 206 / 416).
+ */
+async function getSignedVideo(req, res, token) {
+    try {
+        const payload = await RecordingVideoToken.check(token);
+        if (!payload) {
+            res.writeHead(403, {
+                "Content-Type": "text/plain"
+            });
+            res.end("403 Forbidden\n");
+            return;
+        }
+        const item = await findRecording(payload.maindomain, payload.session_id, payload.start_time);
+        if (!item) {
+            throw new Error('Recording not found');
+        }
+        const { mp4FilePath, fileSize } = await videoFile(item);
+        sendVideoFile(req, res, mp4FilePath, fileSize, false);
+    } catch (err) {
+        logger.error("getSignedVideo: " + err);
+        send404(res);
     }
 }
 
@@ -484,6 +610,9 @@ module.exports = {
     getRecordings,
     prepareVideoFile,
     getVideo,
+    getVideoUrl,
+    getSignedVideo,
+    parseRange,
     getProfiles,
     addRemoveProfiles,
     deleteOldRecordings,

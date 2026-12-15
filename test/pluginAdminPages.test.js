@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * Tests for plugin admin pages (SysAid 13821 M5): manifest routing (old admin vs admin-next), the adminPages status,
+ * Tests for plugin admin pages (SysAid 13821 M5, one admin since M6): manifest routing (v2 -> admin, v1 refused), the adminPages status,
  * the per-plugin check + per-folder build queue in src/staticFolders.js, and the plugin REST changes in src/plugin.js
  * (upload reply id, config-only POST, FLAGs 0-6/0-7/0-8), and the M5 prep review fixes (#2, #3, #7-#11, #15). No npm
  * runs: buildFolder is an async fake per folder (a test can hold it open with a gate) and
@@ -66,31 +66,27 @@ beforeEach(() => {
     env = {
         root,
         saved: {
-            adminNext: Common.adminNext, isRestServer: Common.isRestServer, isDaemonProcess: Common.isDaemonProcess,
+            isRestServer: Common.isRestServer, isDaemonProcess: Common.isDaemonProcess,
             srcRoot: Static.srcRootFolder, staticFolder: Static.staticFolder, folders: Static.folders,
             loaded: Static.moduleLoaded, events: Static.waitEvents, slice: Static.MODULE_WAIT_SLICE_MS,
             plugins: Plugin.plugins, pluginsLoaded: Plugin.pluginsLoaded, pluginsFolder: Plugin.pluginsFolder,
             sendMessage: Plugin.sendMessage, buildPluginFolder: Plugin.buildPluginFolder, db: Common.db,
             logAdminEvent: eventLog.logAdminEvent,
             ownerOverride: StaticOwner.override, storeBackend: AdminPagesStore.backend,
-            adminNextAtBoot: Static.adminNextAtBoot, adminNextWarned: Static.adminNextWarned,
             pendingUploads: Plugin.pendingUploads, killGrace: Static.KILL_GRACE_MS, rootDir: Common.rootDir,
         },
         builds: [],
         npm: [],
         checkResult: () => ({ stdout: "ok" }),
     };
-    Common.adminNext = true;
     Common.isRestServer = true;
     Common.isDaemonProcess = false;
     Static.srcRootFolder = path.join(root, "static-src");
     Static.staticFolder = path.join(root, "static");
     const admin = new Static("nubo-admin", "admin", ["next"]);
-    const next = new Static("nubo-admin/next", "admin-next");
-    write(path.join(next.srcPath, "package.json"), JSON.stringify({ scripts: { build: "x", "check:plugin": "y" } }));
-    fs.mkdirSync(path.join(next.srcPath, "node_modules"), { recursive: true });
-    fs.mkdirSync(admin.srcPath, { recursive: true });
-    for (const f of [admin, next]) {
+    write(path.join(admin.srcPath, "package.json"), JSON.stringify({ scripts: { build: "x", "check:plugin": "y" } }));
+    fs.mkdirSync(path.join(admin.srcPath, "node_modules"), { recursive: true });
+    for (const f of [admin]) {
         f.buildFolder = async () => {
             env.builds.push({ dist: f.dist, plugins: listPlugins(f) });
             if (env.buildHook) {
@@ -98,7 +94,7 @@ beforeEach(() => {
             }
         };
     }
-    Static.folders = { admin, "admin-next": next };
+    Static.folders = { admin };
     Static.moduleLoaded = true;
     Static.waitEvents = [];
     commonUtils.execCmd = async (cmd, args, opts) => {
@@ -131,7 +127,6 @@ afterEach(async () => {
         }
     }
     commonUtils.execCmd = realExecCmd;
-    Common.adminNext = s.adminNext;
     Common.isRestServer = s.isRestServer;
     Common.isDaemonProcess = s.isDaemonProcess;
     Static.srcRootFolder = s.srcRoot;
@@ -149,8 +144,6 @@ afterEach(async () => {
     eventLog.logAdminEvent = s.logAdminEvent;
     StaticOwner.override = s.ownerOverride;
     AdminPagesStore.backend = s.storeBackend;
-    Static.adminNextAtBoot = s.adminNextAtBoot;
-    Static.adminNextWarned = s.adminNextWarned;
     Static.KILL_GRACE_MS = s.killGrace;
     Common.rootDir = s.rootDir;
     Plugin.pendingUploads = s.pendingUploads;
@@ -176,70 +169,113 @@ function makePlugin(id, staticPlugIns, moduleJS) {
 
 // ---------------------------------------------------------------- routing + status
 
-test("v2 folder: copied to admin-next only, checked, one admin-next build, status building -> ok", async () => {
+test("v2 folder: copied to the admin, checked, one admin build, status building -> ok", async () => {
     const moduleJS = makePluginSrc(env.root, { "admin-next": { v2: true } });
     const p = makePlugin("appx", [{ staticFolder: "admin", path: "../admin-next" }], moduleJS);
     await p.initStaticPlugins();
     assert.deepEqual(p.adminPages, { status: "building" });
     await p.adminPagesDone;
     assert.deepEqual(p.adminPages, { status: "ok" });
-    assert.ok(fs.existsSync(path.join(copyPath("admin-next", "appx"), "main.js")));
-    assert.ok(fs.existsSync(path.join(copyPath("admin-next", "appx"), ".hash")));
-    assert.ok(!fs.existsSync(copyPath("admin", "appx")));
-    assert.deepEqual(env.builds, [{ dist: "admin-next", plugins: ["appx"] }]);
+    assert.ok(fs.existsSync(path.join(copyPath("admin", "appx"), "main.js")));
+    assert.ok(fs.existsSync(path.join(copyPath("admin", "appx"), ".hash")));
+    assert.deepEqual(env.builds, [{ dist: "admin", plugins: ["appx"] }]);
     assert.deepEqual(env.npm.map((c) => c.args), [["run", "check:plugin", "--", "appx"]]);
-    assert.equal(env.npm[0].cwd, Static.folders["admin-next"].srcPath);
+    assert.equal(env.npm[0].cwd, Static.folders["admin"].srcPath);
 });
 
-test("no manifest: old admin as today, status needsMigration", async () => {
+/** Capture logger.warn / logger.info lines of staticFolders.js and plugin.js while fn runs */
+async function captureLogs(fn) {
+    const lines = [];
+    const loggers = [Static.__logger, Plugin.__logger].filter(Boolean);
+    assert.equal(loggers.length, 2, "test hooks: staticFolders.js and plugin.js export their logger");
+    const saved = loggers.map((l) => ({ warn: l.warn, info: l.info }));
+    for (const l of loggers) {
+        l.warn = (msg) => lines.push(`warn: ${msg}`);
+        l.info = (msg) => lines.push(`info: ${msg}`);
+    }
+    try {
+        await fn();
+    } finally {
+        loggers.forEach((l, i) => Object.assign(l, saved[i]));
+    }
+    return lines;
+}
+
+test("no manifest (v1 pages): refused, nothing copied, a previous copy removed, status needsMigration with the migrate log", async () => {
+    const moduleJS = makePluginSrc(env.root, { admin: {} });
+    // a built copy of an earlier version (v2 pages); old Vue 2 copies are already purged by the folder's startup
+    // (staticFolders.test.js)
+    write(path.join(copyPath("admin", "oldp"), "main.js"), "earlier copy");
+    write(path.join(copyPath("admin", "oldp"), "nubo-admin-plugin.json"), JSON.stringify({ apiVersion: 2 }));
+    write(path.join(copyPath("admin", "oldp"), ".hash"), "h");
+    const p = makePlugin("oldp", [{ staticFolder: "admin", path: "../admin" }], moduleJS);
+    const logs = await captureLogs(async () => {
+        await p.initStaticPlugins();
+        assert.deepEqual(p.adminPages, { status: "needsMigration" });
+        await p.adminPagesDone;
+    });
+    assert.deepEqual(p.adminPages, { status: "needsMigration" });
+    assert.ok(!fs.existsSync(copyPath("admin", "oldp")), "previous copy removed");
+    assert.deepEqual(env.builds, [{ dist: "admin", plugins: [] }], "rebuilt without it");
+    assert.equal(env.npm.length, 0, "no check: nothing copied");
+    assert.ok(logs.includes("warn: plugin oldp: admin pages use the old (Vue 2) admin API; migrate them (apiVersion 2)"), logs.join("\n"));
+});
+
+test("v1 pages of a plugin with no previous copy: refused without a build", async () => {
     const moduleJS = makePluginSrc(env.root, { admin: {} });
     const p = makePlugin("oldp", [{ staticFolder: "admin", path: "../admin" }], moduleJS);
     await p.initStaticPlugins();
-    assert.deepEqual(p.adminPages, { status: "needsMigration" });
     await p.adminPagesDone;
     assert.deepEqual(p.adminPages, { status: "needsMigration" });
-    assert.ok(fs.existsSync(path.join(copyPath("admin", "oldp"), "main.js")));
-    assert.ok(!fs.existsSync(copyPath("admin-next", "oldp")));
-    assert.deepEqual(env.builds, [{ dist: "admin", plugins: ["oldp"] }]);
-    assert.equal(env.npm.length, 0, "no check for the old admin");
+    assert.ok(!fs.existsSync(copyPath("admin", "oldp")));
+    assert.deepEqual(env.builds, []);
+    // called directly, the folder refuses it too
+    const r = await Static.addPluginToStaticFolder("admin", path.join(path.dirname(moduleJS), "../admin"), "oldp");
+    assert.equal(r.ok, false);
+    assert.equal(r.folder, null);
+    assert.match(r.message, /old \(Vue 2\) admin API; migrate them \(apiVersion 2\)/);
+    assert.ok(!fs.existsSync(copyPath("admin", "oldp")));
 });
 
-test("invalid manifest or apiVersion 1: treated as v1", async () => {
+test("invalid manifest or apiVersion 1: refused as v1", async () => {
     for (const manifest of ["{not json", JSON.stringify({ apiVersion: "2" }), JSON.stringify({ apiVersion: 1 })]) {
-        const dir = path.join(env.root, `m${env.builds.length}`);
+        const dir = path.join(env.root, `m${manifest.length}`);
         write(path.join(dir, "nubo-admin-plugin.json"), manifest);
         const route = await Static.routeStaticPlugin("admin", dir, "x");
-        assert.deepEqual(route, { folder: "admin", admin: true, apiVersion: 1 });
+        assert.deepEqual(route, { folder: null, admin: true, apiVersion: 1, message: Static.V1_MESSAGE });
     }
+    const v2dir = path.join(env.root, "v2");
+    write(path.join(v2dir, "nubo-admin-plugin.json"), JSON.stringify({ apiVersion: 2 }));
+    assert.deepEqual(await Static.routeStaticPlugin("admin", v2dir, "x"), { folder: "admin", admin: true, apiVersion: 2 });
     assert.deepEqual(await Static.routeStaticPlugin("desktop", env.root, "x"), { folder: "desktop", admin: false, apiVersion: 1 });
 });
 
-test("v2 with adminNext off: not copied anywhere, status none with a message", async () => {
-    Common.adminNext = false;
-    delete Static.folders["admin-next"];
-    const moduleJS = makePluginSrc(env.root, { "admin-next": { v2: true } });
-    const p = makePlugin("appx", [{ staticFolder: "admin", path: "../admin-next" }], moduleJS);
-    await p.initStaticPlugins();
-    await p.adminPagesDone;
-    assert.equal(p.adminPages.status, "none");
-    assert.match(p.adminPages.message, /adminNext/);
-    assert.ok(!fs.existsSync(copyPath("admin", "appx")));
-    assert.deepEqual(env.builds, []);
+test("a stale adminNext setting changes nothing: v2 pages still go to the admin", async () => {
+    for (const value of [true, false]) {
+        Common.adminNext = value;
+        const v2dir = path.join(env.root, "v2");
+        write(path.join(v2dir, "nubo-admin-plugin.json"), JSON.stringify({ apiVersion: 2 }));
+        assert.equal((await Static.routeStaticPlugin("admin", v2dir, "x")).folder, "admin");
+    }
+    delete Common.adminNext;
 });
 
-test("two admin entries (v1 + v2): each routed by its own manifest, status from the v2 entry", async () => {
+test("two admin entries (v1 + v2): the v2 entry is used, the v1 entry ignored with an info log (no migrate warning)", async () => {
     const moduleJS = makePluginSrc(env.root, { admin: {}, "admin-next": { v2: true } });
     const p = makePlugin("both", [
         { staticFolder: "admin", path: "../admin" },
         { staticFolder: "admin", path: "../admin-next" },
     ], moduleJS);
-    await p.initStaticPlugins();
-    assert.deepEqual(p.adminPages, { status: "building" });
-    await p.adminPagesDone;
+    const logs = await captureLogs(async () => {
+        await p.initStaticPlugins();
+        assert.deepEqual(p.adminPages, { status: "building" });
+        await p.adminPagesDone;
+    });
     assert.deepEqual(p.adminPages, { status: "ok" });
-    assert.match(fs.readFileSync(path.join(copyPath("admin", "both"), "main.js"), "utf-8"), /\/\/ admin$/);
-    assert.match(fs.readFileSync(path.join(copyPath("admin-next", "both"), "main.js"), "utf-8"), /\/\/ admin-next$/);
-    assert.deepEqual(env.builds.map((b) => b.dist).sort(), ["admin", "admin-next"]);
+    assert.match(fs.readFileSync(path.join(copyPath("admin", "both"), "main.js"), "utf-8"), /\/\/ admin-next$/);
+    assert.deepEqual(env.builds, [{ dist: "admin", plugins: ["both"] }]);
+    assert.ok(!logs.some((l) => /migrate them/.test(l)), logs.join("\n"));
+    assert.ok(logs.includes("info: plugin both: old (Vue 2) admin entry admin ignored; its apiVersion 2 admin entry is used"), logs.join("\n"));
 });
 
 test("no admin entry: status none", async () => {
@@ -264,7 +300,7 @@ test("check failure: copy and .hash removed, buildFailed with the last 20 lines;
     assert.equal(p.adminPages.message.split("\n").length, 20);
     assert.equal(p.adminPages.message.split("\n")[0], lines[10]);
     assert.equal(p.adminPages.message.split("\n")[19], lines[29]);
-    assert.ok(!fs.existsSync(copyPath("admin-next", "bad")), "copy removed (with its .hash)");
+    assert.ok(!fs.existsSync(copyPath("admin", "bad")), "copy removed (with its .hash)");
     assert.deepEqual(env.builds, [], "the console did not change: nothing to build");
 
     // the next init retries (no stale hash saying "already up to date")
@@ -276,7 +312,7 @@ test("check failure: copy and .hash removed, buildFailed with the last 20 lines;
 });
 
 test("missing check:plugin script: check skipped, build runs", async () => {
-    write(path.join(Static.folders["admin-next"].srcPath, "package.json"), JSON.stringify({ scripts: { build: "x" } }));
+    write(path.join(Static.folders["admin"].srcPath, "package.json"), JSON.stringify({ scripts: { build: "x" } }));
     const moduleJS = makePluginSrc(env.root, { "admin-next": { v2: true } });
     const p = makePlugin("appx", [{ staticFolder: "admin", path: "../admin-next" }], moduleJS);
     await p.initStaticPlugins();
@@ -286,10 +322,10 @@ test("missing check:plugin script: check skipped, build runs", async () => {
     assert.equal(env.builds.length, 1);
 });
 
-test("admin-next full build failure: copy removed, buildFailed, console rebuilt without it (FLAG 0-2)", async () => {
+test("admin full build failure: copy removed, buildFailed, console rebuilt without it (FLAG 0-2)", async () => {
     let n = 0;
     env.buildHook = async (f) => {
-        if (f.dist === "admin-next" && listPlugins(f).includes("appx")) {
+        if (f.dist === "admin" && listPlugins(f).includes("appx")) {
             n++;
             throw new commonUtils.ExecCmdError("Error: Command failed", null, "vite build\nerror: boom", "");
         }
@@ -299,30 +335,38 @@ test("admin-next full build failure: copy removed, buildFailed, console rebuilt 
     await p.initStaticPlugins();
     await p.adminPagesDone;
     assert.deepEqual(p.adminPages, { status: "buildFailed", message: "vite build\nerror: boom" });
-    assert.ok(!fs.existsSync(copyPath("admin-next", "appx")));
-    await Static.folders["admin-next"]._building;
-    assert.deepEqual(env.builds, [{ dist: "admin-next", plugins: ["appx"] }, { dist: "admin-next", plugins: [] }]);
+    assert.ok(!fs.existsSync(copyPath("admin", "appx")));
+    await Static.folders["admin"]._building;
+    assert.deepEqual(env.builds, [{ dist: "admin", plugins: ["appx"] }, { dist: "admin", plugins: [] }]);
 });
 
-test("old admin full build failure: copy kept but its .hash removed so the next add retries (FLAG 0-2)", async () => {
-    env.buildHook = async () => { throw new Error("vue-cli failed"); };
-    const moduleJS = makePluginSrc(env.root, { admin: {} });
-    const r = await Static.addPluginToStaticFolder("admin", path.join(path.dirname(moduleJS), "../admin"), "oldp");
+test("desktop full build failure: copy kept but its .hash removed so the next add retries (FLAG 0-2)", async () => {
+    Static.folders.desktop = new Static("nubo-desktop-client", "desktop");
+    Static.folders.desktop.buildFolder = async () => {
+        env.builds.push({ dist: "desktop" });
+        if (env.buildHook) {
+            await env.buildHook(Static.folders.desktop);
+        }
+    };
+    env.buildHook = async () => { throw new Error("desktop build failed"); };
+    const moduleJS = makePluginSrc(env.root, { desk: {} });
+    const r = await Static.addPluginToStaticFolder("desktop", path.join(path.dirname(moduleJS), "../desk"), "dp");
     assert.equal(r.ok, false);
-    assert.equal(r.message, "vue-cli failed");
-    assert.ok(fs.existsSync(path.join(copyPath("admin", "oldp"), "main.js")));
-    assert.ok(!fs.existsSync(path.join(copyPath("admin", "oldp"), ".hash")));
+    assert.equal(r.message, "desktop build failed");
+    assert.ok(fs.existsSync(path.join(Static.folders.desktop.pluginPath("dp"), "main.js")));
+    assert.ok(!fs.existsSync(path.join(Static.folders.desktop.pluginPath("dp"), ".hash")));
     env.buildHook = null;
-    const r2 = await Static.addPluginToStaticFolder("admin", path.join(path.dirname(moduleJS), "../admin"), "oldp");
+    const r2 = await Static.addPluginToStaticFolder("desktop", path.join(path.dirname(moduleJS), "../desk"), "dp");
     assert.equal(r2.ok, true);
     assert.equal(r2.upToDate, undefined, "rebuilt, not 'already up to date'");
     assert.equal(env.builds.length, 2);
+    assert.equal(env.npm.length, 0, "desktop copies are not checked");
 });
 
 // ---------------------------------------------------------------- queue
 
 test("build queue: one build at a time, pending requests coalesce into one build (FLAG 0-3)", async () => {
-    const folder = Static.folders["admin-next"];
+    const folder = Static.folders["admin"];
     const g = gate();
     let running = 0;
     let maxRunning = 0;
@@ -381,9 +425,9 @@ function guardUncheckedCopies() {
         return r;
     };
     env.buildHook = async (f) => {
-        if (f.dist === "admin-next") {
+        if (f.dist === "admin") {
             for (const id of listPlugins(f)) {
-                assert.ok(env.passed.has(id), `build of admin-next included unchecked copy ${id}`);
+                assert.ok(env.passed.has(id), `build of the admin included unchecked copy ${id}`);
             }
         }
         if (env.buildHook2) {
@@ -408,17 +452,17 @@ test("a copy landing during another plugin's check waits in staging and is never
     await waitFor(() => env.npm.some((c) => c.args[3] === "a"));
     await b.initStaticPlugins();
     await new Promise((r) => setTimeout(r, 30));
-    assert.deepEqual(listPlugins(Static.folders["admin-next"]), ["a"], "b is staged, not in src/plugins, while a is checked");
+    assert.deepEqual(listPlugins(Static.folders["admin"]), ["a"], "b is staged, not in src/plugins, while a is checked");
     assert.deepEqual(b.adminPages, { status: "building" });
     holdA.open();
     await Promise.all([a.adminPagesDone, b.adminPagesDone]);
     assert.deepEqual(a.adminPages, { status: "ok" }, "a is not blamed for b");
     assert.equal(b.adminPages.status, "buildFailed");
     assert.match(b.adminPages.message, /TS2322/);
-    assert.deepEqual(env.builds, [{ dist: "admin-next", plugins: ["a"] }]);
-    assert.deepEqual(listPlugins(Static.folders["admin-next"]), ["a"]);
-    assert.ok(fs.existsSync(path.join(copyPath("admin-next", "a"), ".hash")));
-    assert.deepEqual(fs.readdirSync(Static.folders["admin-next"].stagingPath()).filter((n) => n !== ".hold"), [], "staging cleaned");
+    assert.deepEqual(env.builds, [{ dist: "admin", plugins: ["a"] }]);
+    assert.deepEqual(listPlugins(Static.folders["admin"]), ["a"]);
+    assert.ok(fs.existsSync(path.join(copyPath("admin", "a"), ".hash")));
+    assert.deepEqual(fs.readdirSync(Static.folders["admin"].stagingPath()).filter((n) => n !== ".hold"), [], "staging cleaned");
 });
 
 test("a removal requested during a build waits for it (#2 scenario B)", async () => {
@@ -432,30 +476,30 @@ test("a removal requested during a build waits for it (#2 scenario B)", async ()
     env.buildHook = async (f) => {
         if (env.builds.length === 1) {
             await hold.p;
-            cDuringBuild = fs.existsSync(path.join(copyPath("admin-next", "c"), "main.js"));
+            cDuringBuild = fs.existsSync(path.join(copyPath("admin", "c"), "main.js"));
         }
     };
     await a.initStaticPlugins();
     await waitFor(() => env.builds.length === 1);
     const removal = Static.removePluginFromStaticFolder("admin", "c");
     await new Promise((r) => setTimeout(r, 30));
-    assert.ok(fs.existsSync(copyPath("admin-next", "c")), "c still there while the build runs");
+    assert.ok(fs.existsSync(copyPath("admin", "c")), "c still there while the build runs");
     hold.open();
     await Promise.all([a.adminPagesDone, removal]);
     assert.equal(cDuringBuild, true);
     assert.deepEqual(a.adminPages, { status: "ok" });
     assert.deepEqual(env.builds.map((b) => b.plugins), [["a", "c"], ["a"]]);
-    assert.ok(!fs.existsSync(copyPath("admin-next", "c")));
+    assert.ok(!fs.existsSync(copyPath("admin", "c")));
 });
 
 test("a re-upload during the plugin's own check does not touch the copy being checked (#2 scenario C)", async () => {
     const hold = gate();
     const seen = [];
     env.checkResult = async (id) => {
-        seen.push(fs.readFileSync(path.join(copyPath("admin-next", id), "main.js"), "utf-8"));
+        seen.push(fs.readFileSync(path.join(copyPath("admin", id), "main.js"), "utf-8"));
         if (seen.length === 1) {
             await hold.p;
-            seen.push(fs.readFileSync(path.join(copyPath("admin-next", id), "main.js"), "utf-8"));
+            seen.push(fs.readFileSync(path.join(copyPath("admin", id), "main.js"), "utf-8"));
         }
         return { stdout: "ok" };
     };
@@ -469,13 +513,13 @@ test("a re-upload during the plugin's own check does not touch the copy being ch
     assert.match(seen[0], /a v1/);
     assert.match(seen[1], /a v1/, "unchanged during its check");
     assert.match(seen[2], /a v2/, "v2 checked in the next batch");
-    assert.match(fs.readFileSync(path.join(copyPath("admin-next", "a"), "main.js"), "utf-8"), /a v2/);
+    assert.match(fs.readFileSync(path.join(copyPath("admin", "a"), "main.js"), "utf-8"), /a v2/);
     assert.deepEqual(p2.adminPages, { status: "ok" });
     assert.deepEqual(env.builds.map((b) => b.plugins), [["a"], ["a"]]);
 });
 
 test("coalesced batch whose build fails: only the plugin that breaks it is removed (#9)", async () => {
-    const folder = Static.folders["admin-next"];
+    const folder = Static.folders["admin"];
     const hold = gate();
     env.buildHook = async (f) => {
         if (env.builds.length === 1) {
@@ -500,12 +544,12 @@ test("coalesced batch whose build fails: only the plugin that breaks it is remov
     // [] init, [a,b] fails, [] baseline, [a] ok; [a,b] again is known to fail: b blamed without building it
     assert.deepEqual(env.builds.map((x) => x.plugins), [[], ["a", "b"], [], ["a"]]);
     assert.deepEqual(listPlugins(folder), ["a"]);
-    assert.ok(fs.existsSync(path.join(copyPath("admin-next", "a"), ".hash")));
+    assert.ok(fs.existsSync(path.join(copyPath("admin", "a"), ".hash")));
     assert.deepEqual(folder.stateOf("a"), { ok: true });
 });
 
 test("two new plugins that each break the build: both blamed, each with its own error; a good one is kept (#9)", async () => {
-    const folder = Static.folders["admin-next"];
+    const folder = Static.folders["admin"];
     const hold = gate();
     env.buildHook = async (f) => {
         if (env.builds.length === 1) {
@@ -533,17 +577,17 @@ test("two new plugins that each break the build: both blamed, each with its own 
 
 // ---------------------------------------------------------------- init build vs up-to-date copies (review #3, #7)
 
-/** An admin-next copy that was in a successful build: same files and .hash as addPluginToStaticFolder leaves */
+/** An admin copy that was in a successful build: same files and .hash as addPluginToStaticFolder leaves */
 async function committedCopy(p) {
     const srcPath = path.join(path.dirname(p.moduleJS), p.staticPlugIns[0].path);
-    const dest = copyPath("admin-next", p.id);
+    const dest = copyPath("admin", p.id);
     fs.mkdirSync(dest, { recursive: true });
     fs.cpSync(srcPath, dest, { recursive: true });
     fs.writeFileSync(path.join(dest, ".hash"), await Static.computeMetaHash(srcPath));
 }
 
 test("up-to-date copy during the folder's init build: building until it ends, then ok (#3)", async () => {
-    const folder = Static.folders["admin-next"];
+    const folder = Static.folders["admin"];
     const p = v2Plugin("a");
     await committedCopy(p);
     const hold = gate();
@@ -564,7 +608,7 @@ test("up-to-date copy during the folder's init build: building until it ends, th
 });
 
 test("init build fails with no plugin to blame: every plugin in it reports the core error (#3)", async () => {
-    const folder = Static.folders["admin-next"];
+    const folder = Static.folders["admin"];
     const p = v2Plugin("a");
     await committedCopy(p);
     env.buildHook = async () => {
@@ -576,11 +620,11 @@ test("init build fails with no plugin to blame: every plugin in it reports the c
     assert.equal(folder.status, Static.STATIC_STATUS_ERROR);
     assert.deepEqual(p.adminPages, { status: "buildFailed", message: "src/stores/session.ts(3,1): error TS1005: core" });
     assert.deepEqual(env.npm.map((c) => c.args[3]), ["a"], "the copy was checked again (it passed)");
-    assert.ok(fs.existsSync(copyPath("admin-next", "a")), "a copy that passes its check is kept");
+    assert.ok(fs.existsSync(copyPath("admin", "a")), "a copy that passes its check is kept");
 });
 
 test("init build fails because a core change breaks an installed copy: that copy is removed and the console rebuilt (#3)", async () => {
-    const folder = Static.folders["admin-next"];
+    const folder = Static.folders["admin"];
     const p = v2Plugin("a");
     const q = v2Plugin("q");
     await committedCopy(p);
@@ -602,11 +646,11 @@ test("init build fails because a core change breaks an installed copy: that copy
 });
 
 test(".hash is written only after the build succeeds; at startup a copy without .hash is removed (#7)", async () => {
-    const folder = Static.folders["admin-next"];
+    const folder = Static.folders["admin"];
     const hold = gate();
     let hashDuringBuild;
     env.buildHook = async () => {
-        hashDuringBuild = fs.existsSync(path.join(copyPath("admin-next", "a"), ".hash"));
+        hashDuringBuild = fs.existsSync(path.join(copyPath("admin", "a"), ".hash"));
         await hold.p;
     };
     const a = v2Plugin("a");
@@ -615,13 +659,13 @@ test(".hash is written only after the build succeeds; at startup a copy without 
     hold.open();
     await a.adminPagesDone;
     assert.equal(hashDuringBuild, false);
-    assert.ok(fs.existsSync(path.join(copyPath("admin-next", "a"), ".hash")));
+    assert.ok(fs.existsSync(path.join(copyPath("admin", "a"), ".hash")));
 
     // "restart": a copy left without .hash (crash during its check/build) is removed, a committed one is kept
-    write(path.join(copyPath("admin-next", "half"), "main.js"), "partial");
-    const restarted = new Static("nubo-admin/next", "admin-next");
+    write(path.join(copyPath("admin", "half"), "main.js"), "partial");
+    const restarted = new Static("nubo-admin", "admin", ["next"]);
     restarted.buildFolder = folder.buildFolder;
-    Static.folders["admin-next"] = restarted;
+    Static.folders["admin"] = restarted;
     env.buildHook = null;
     await restarted.init();
     assert.deepEqual(listPlugins(restarted), ["a"]);
@@ -642,8 +686,8 @@ test("a failed copy (cp error) leaves nothing in src/plugins or in staging (#7)"
     await a.adminPagesDone;
     assert.equal(a.adminPages.status, "buildFailed");
     assert.match(a.adminPages.message, /No space left/);
-    assert.ok(!fs.existsSync(copyPath("admin-next", "a")));
-    const staging = Static.folders["admin-next"].stagingPath();
+    assert.ok(!fs.existsSync(copyPath("admin", "a")));
+    const staging = Static.folders["admin"].stagingPath();
     assert.deepEqual(fs.existsSync(staging) ? fs.readdirSync(staging) : [], []);
     assert.deepEqual(env.builds, []);
 });
@@ -651,7 +695,7 @@ test("a failed copy (cp error) leaves nothing in src/plugins or in staging (#7)"
 // ---------------------------------------------------------------- queue robustness (review #8)
 
 test("an exception inside the drain loop settles every waiter (never stuck at building) and the queue keeps working (#8)", async () => {
-    const folder = Static.folders["admin-next"];
+    const folder = Static.folders["admin"];
     const realCheck = folder.runPluginCheck;
     folder.runPluginCheck = async () => { throw new Error("EACCES: permission denied, rm"); };
     const a = v2Plugin("a");
@@ -659,7 +703,7 @@ test("an exception inside the drain loop settles every waiter (never stuck at bu
     await a.adminPagesDone;
     assert.equal(a.adminPages.status, "buildFailed");
     assert.match(a.adminPages.message, /EACCES/);
-    assert.ok(!fs.existsSync(copyPath("admin-next", "a")), "the possibly unchecked copy is removed");
+    assert.ok(!fs.existsSync(copyPath("admin", "a")), "the possibly unchecked copy is removed");
     await waitFor(() => folder._building === null);
     folder.runPluginCheck = realCheck;
     const a2 = v2Plugin("a", "v2");
@@ -678,7 +722,7 @@ test("check timeout: buildFailed says 'timed out'; check and build commands get 
     assert.equal(env.checkOpts.timeout, Static.CHECK_TIMEOUT_MS);
 
     // the real buildFolder passes BUILD_TIMEOUT_MS to npm run build
-    const f = new Static("nubo-admin/next", "admin-next");
+    const f = new Static("nubo-admin", "admin", ["next"]);
     let buildOpts;
     commonUtils.execCmd = async (cmd, args, opts) => {
         buildOpts = opts;
@@ -717,8 +761,8 @@ test("re-init while the plugin's build is queued: 'up to date' reports that buil
 test("boot-time add waits for the module past one wait slice instead of failing (FLAG 0-4)", async () => {
     Static.moduleLoaded = false;
     Static.MODULE_WAIT_SLICE_MS = 20;
-    const moduleJS = makePluginSrc(env.root, { admin: {} });
-    const add = Static.addPluginToStaticFolder("admin", path.join(path.dirname(moduleJS), "../admin"), "late");
+    const moduleJS = makePluginSrc(env.root, { "admin-next": { v2: true } });
+    const add = Static.addPluginToStaticFolder("admin", path.join(path.dirname(moduleJS), "../admin-next"), "late");
     await new Promise((r) => setTimeout(r, 70));
     Static.moduleLoaded = true;
     const r = await add;
@@ -728,15 +772,15 @@ test("boot-time add waits for the module past one wait slice instead of failing 
 
 // ---------------------------------------------------------------- removal
 
-test("deactivate: the copy is removed from whichever admin folder holds it; only that folder rebuilds", async () => {
+test("deactivate: the admin copy is removed and the admin rebuilt", async () => {
     const moduleJS = makePluginSrc(env.root, { "admin-next": { v2: true } });
     const p = makePlugin("appx", [{ staticFolder: "admin", path: "../admin-next" }], moduleJS);
     await p.initStaticPlugins();
     await p.adminPagesDone;
     env.builds = [];
     await Static.removePluginFromStaticFolder("admin", "appx");
-    assert.ok(!fs.existsSync(copyPath("admin-next", "appx")));
-    assert.deepEqual(env.builds, [{ dist: "admin-next", plugins: [] }]);
+    assert.ok(!fs.existsSync(copyPath("admin", "appx")));
+    assert.deepEqual(env.builds, [{ dist: "admin", plugins: [] }]);
 
     // Plugin.removeStaticPlugins resets the status; declaring "admin" twice removes once
     const p2 = makePlugin("both", [{ staticFolder: "admin", path: "a" }, { staticFolder: "admin", path: "b" }], moduleJS);
@@ -753,15 +797,18 @@ test("deactivate: the copy is removed from whichever admin folder holds it; only
     assert.deepEqual(p2.adminPages, { status: "none" });
 });
 
-test("upgrade v1 -> v2 only: the stale old-admin copy is removed", async () => {
+test("upgrade v1 -> v2: the old Vue 2 copy (with an old .hash) is replaced by the checked v2 copy in one build", async () => {
     const moduleJS = makePluginSrc(env.root, { "admin-next": { v2: true } });
     write(path.join(copyPath("admin", "appx"), "main.js"), "old");
+    write(path.join(copyPath("admin", "appx"), ".hash"), "old-hash");
     const p = makePlugin("appx", [{ staticFolder: "admin", path: "../admin-next" }], moduleJS);
     await p.initStaticPlugins();
     await p.adminPagesDone;
-    assert.ok(!fs.existsSync(copyPath("admin", "appx")));
-    assert.ok(fs.existsSync(copyPath("admin-next", "appx")));
-    assert.deepEqual(env.builds.map((b) => b.dist).sort(), ["admin", "admin-next"]);
+    assert.deepEqual(p.adminPages, { status: "ok" });
+    assert.match(fs.readFileSync(path.join(copyPath("admin", "appx"), "main.js"), "utf-8"), /\/\/ admin-next$/);
+    assert.ok(fs.existsSync(path.join(copyPath("admin", "appx"), "nubo-admin-plugin.json")));
+    assert.deepEqual(env.builds, [{ dist: "admin", plugins: ["appx"] }]);
+    assert.deepEqual(env.npm.map((c) => c.args), [["run", "check:plugin", "--", "appx"]]);
 });
 
 // ---------------------------------------------------------------- REST
@@ -890,10 +937,10 @@ test("updatePluginFolderIfNeeded with a missing plugin folder re-extracts withou
 
 // ---------------------------------------------------------------- upgrades that drop admin pages (review #10)
 
-test("upgrade to a version without admin entries removes the old copies from both admin folders (#10)", async () => {
-    write(path.join(copyPath("admin", "up"), "main.js"), "old v1");
-    write(path.join(copyPath("admin-next", "up"), "main.js"), "old v2");
-    write(path.join(copyPath("admin-next", "up"), ".hash"), "h");
+test("upgrade to a version without admin entries removes the old admin copy (#10)", async () => {
+    write(path.join(copyPath("admin", "up"), "main.js"), "old v2");
+    write(path.join(copyPath("admin", "up"), "nubo-admin-plugin.json"), JSON.stringify({ apiVersion: 2 }));
+    write(path.join(copyPath("admin", "up"), ".hash"), "h");
     const moduleJS = makePluginSrc(env.root, { desk: {} });
     Static.folders.desktop = new Static("nubo-desktop-client", "desktop");
     Static.folders.desktop.buildFolder = async () => { env.builds.push({ dist: "desktop" }); };
@@ -903,10 +950,9 @@ test("upgrade to a version without admin entries removes the old copies from bot
         await p.adminPagesDone;
         assert.deepEqual(p.adminPages, { status: "none" });
         assert.ok(!fs.existsSync(copyPath("admin", "up")));
-        assert.ok(!fs.existsSync(copyPath("admin-next", "up")));
     }
-    assert.deepEqual(env.builds.filter((b) => b.dist !== "desktop").map((b) => b.dist).sort(), ["admin", "admin-next"],
-        "each admin folder rebuilt once; nothing when there is no copy");
+    assert.deepEqual(env.builds.filter((b) => b.dist !== "desktop").map((b) => b.dist), ["admin"],
+        "the admin rebuilt once; nothing when there is no copy");
 });
 
 /** An installed plugin package whose init() returns `initResponse` */
@@ -922,13 +968,15 @@ function installedPlugin(id, initResponse, active = 1) {
 }
 
 test("init of a version without staticFoldersPlugins still removes the old copies (#10)", async () => {
-    write(path.join(copyPath("admin-next", "nostatic"), "main.js"), "old v2");
+    write(path.join(copyPath("admin", "nostatic"), "main.js"), "old v2");
+    write(path.join(copyPath("admin", "nostatic"), "nubo-admin-plugin.json"), JSON.stringify({ apiVersion: 2 }));
+    write(path.join(copyPath("admin", "nostatic"), ".hash"), "h");
     const p = installedPlugin("nostatic", {});
     await p.init();
     await p.adminPagesDone;
     assert.equal(p.error, "");
     assert.deepEqual(p.adminPages, { status: "none" });
-    assert.ok(!fs.existsSync(copyPath("admin-next", "nostatic")));
+    assert.ok(!fs.existsSync(copyPath("admin", "nostatic")));
 });
 
 // ---------------------------------------------------------------- pending (review #11)
@@ -1055,14 +1103,14 @@ test("two v2 admin entries of one plugin: the first is used, the second refused 
     await p.initStaticPlugins();
     await p.adminPagesDone;
     assert.deepEqual(p.adminPages, { status: "ok" });
-    assert.match(fs.readFileSync(path.join(copyPath("admin-next", "two"), "main.js"), "utf-8"), /\/\/ first$/);
+    assert.match(fs.readFileSync(path.join(copyPath("admin", "two"), "main.js"), "utf-8"), /\/\/ first$/);
     assert.equal(env.builds.length, 1);
     assert.deepEqual(env.npm.map((c) => c.args[3]), ["two"]);
 });
 
 test("boot order: plugins initialised before the rest server started get their admin folders afterwards", async () => {
-    const moduleJS = makePluginSrc(env.root, { admin: {} });
-    const p = makePlugin("bootp", [{ staticFolder: "admin", path: "../admin" }], moduleJS);
+    const moduleJS = makePluginSrc(env.root, { "admin-next": { v2: true } });
+    const p = makePlugin("bootp", [{ staticFolder: "admin", path: "../admin-next" }], moduleJS);
     const q = new Plugin({ id: "inactivep", active: 0 }); // inactive: never initialised, no staticPlugIns
     Common.isRestServer = false;
     await p.initStaticPlugins(); // what init() does at boot: skipped, not the rest server yet
@@ -1073,8 +1121,9 @@ test("boot order: plugins initialised before the rest server started get their a
     Plugin.plugins = { bootp: p, inactivep: q };
     try {
         await Plugin.initStaticPluginsAfterRestServerStart();
-        assert.deepEqual(p.adminPages, { status: "needsMigration" });
+        assert.deepEqual(p.adminPages, { status: "building" });
         await p.adminPagesDone;
+        assert.deepEqual(p.adminPages, { status: "ok" });
         assert.ok(fs.existsSync(path.join(copyPath("admin", "bootp"), "main.js")));
         // a second call (or a later init) does not set it up twice
         await Plugin.initStaticPluginsAfterRestServerStart();
@@ -1185,7 +1234,7 @@ test("two workers: only the owner copies and builds; the non-owner's GET sees pe
 
     // B runs the init first: no copy, no build, no status change
     await w.as(w.B, () => Plugin.handleMessage(w.queue[0]));
-    assert.ok(!fs.existsSync(copyPath("admin-next", "dual")));
+    assert.ok(!fs.existsSync(copyPath("admin", "dual")));
     assert.deepEqual(env.builds, []);
     assert.deepEqual(env.npm, []);
     assert.deepEqual(await w.get(w.B, "dual"), { all: { status: "pending" }, one: { status: "pending" } });
@@ -1196,7 +1245,7 @@ test("two workers: only the owner copies and builds; the non-owner's GET sees pe
     hold.open();
     await w.A.plugins.dual.adminPagesDone;
     assert.equal(w.B.plugins.dual.adminPagesDone, null, "B never queued static work");
-    assert.deepEqual(env.builds, [{ dist: "admin-next", plugins: ["dual"] }]);
+    assert.deepEqual(env.builds, [{ dist: "admin", plugins: ["dual"] }]);
     assert.deepEqual(env.npm.map((c) => c.args[3]), ["dual"]);
     for (const worker of [w.A, w.B]) {
         assert.deepEqual(await w.get(worker, "dual"), { all: { status: "ok" }, one: { status: "ok" } }, `worker ${worker.name}`);
@@ -1207,11 +1256,11 @@ test("two workers: only the owner copies and builds; the non-owner's GET sees pe
     await w.as(w.B, () => Plugin.update("dual", { params: { active: false } }, fakeRes()));
     row.active = 0;
     await w.as(w.B, () => Plugin.handleMessage(w.queue[0]));
-    assert.ok(fs.existsSync(copyPath("admin-next", "dual")), "B leaves the copy alone");
+    assert.ok(fs.existsSync(copyPath("admin", "dual")), "B leaves the copy alone");
     await w.as(w.A, () => Plugin.handleMessage(w.queue.shift()));
-    await waitFor(() => !fs.existsSync(copyPath("admin-next", "dual")));
-    await Static.folders["admin-next"]._building;
-    assert.deepEqual(env.builds, [{ dist: "admin-next", plugins: [] }]);
+    await waitFor(() => !fs.existsSync(copyPath("admin", "dual")));
+    await Static.folders["admin"]._building;
+    assert.deepEqual(env.builds, [{ dist: "admin", plugins: [] }]);
     for (const worker of [w.A, w.B]) {
         assert.deepEqual(await w.get(worker, "dual"), { all: { status: "none" }, one: { status: "none" } });
     }
@@ -1270,9 +1319,9 @@ test("two workers: an upload whose init finds no DB row is dropped everywhere; a
 });
 
 test("a non-owner worker's moduleInit never cleans staging or unbuilt copies, and never builds or changes src/plugins", async () => {
-    const stagedFile = path.join(Static.srcRootFolder, Static.STAGING, "admin-next", "x-123", "main.js");
+    const stagedFile = path.join(Static.srcRootFolder, Static.STAGING, "admin", "x-123", "main.js");
     write(stagedFile, "staged by the owner");
-    write(path.join(copyPath("admin-next", "unbuilt"), "main.js"), "moved in by the owner, not built yet");
+    write(path.join(copyPath("admin", "unbuilt"), "main.js"), "moved in by the owner, not built yet");
     StaticOwner.override = () => false;
     Common.rootDir = env.root;
     const folders = Static.folders;
@@ -1286,13 +1335,13 @@ test("a non-owner worker's moduleInit never cleans staging or unbuilt copies, an
         Static.folders = folders;
     }
     assert.ok(fs.existsSync(stagedFile));
-    assert.ok(fs.existsSync(copyPath("admin-next", "unbuilt")));
+    assert.ok(fs.existsSync(copyPath("admin", "unbuilt")));
     const moduleJS = makePluginSrc(env.root, { "admin-next": { v2: true } });
     const r = await Static.addPluginToStaticFolder("admin", path.join(path.dirname(moduleJS), "../admin-next"), "unbuilt");
     assert.equal(r.ok, false);
     assert.match(r.message, /not the process that owns the static folders/);
-    await Static.removePluginFromFolders(["admin-next"], "unbuilt");
-    assert.ok(fs.existsSync(copyPath("admin-next", "unbuilt")));
+    await Static.removePluginFromFolders(["admin"], "unbuilt");
+    assert.ok(fs.existsSync(copyPath("admin", "unbuilt")));
     assert.deepEqual(env.builds, []);
     assert.deepEqual(env.npm, []);
 });
@@ -1302,9 +1351,10 @@ test("owner failover: the replacement owner's startup rewrites every status left
     // the old owner died in the middle of a build: its record says building, its copy has no .hash
     await AdminPagesStore.set("fo", { status: "building" });
     await AdminPagesStore.set("gone", { status: "ok" });
-    write(path.join(copyPath("admin-next", "fo"), "main.js"), "half done");
-    write(path.join(copyPath("admin-next", "gone"), "main.js"), "of a plugin now inactive");
-    write(path.join(copyPath("admin-next", "gone"), ".hash"), "h");
+    write(path.join(copyPath("admin", "fo"), "main.js"), "half done");
+    write(path.join(copyPath("admin", "gone"), "main.js"), "of a plugin now inactive");
+    write(path.join(copyPath("admin", "gone"), "nubo-admin-plugin.json"), JSON.stringify({ apiVersion: 2 }));
+    write(path.join(copyPath("admin", "gone"), ".hash"), "h");
     // the new owner (fresh process) boots: plugins load before the rest server starts, then their folders are set up
     const C = { name: "C", owner: true, plugins: {}, pendingUploads: new Map() };
     const fo = installedPlugin("fo", { staticFoldersPlugins: [{ staticFolder: "admin", path: "admin-next" }] });
@@ -1322,8 +1372,8 @@ test("owner failover: the replacement owner's startup rewrites every status left
     assert.deepEqual(await w.get(w.B, "fo"), { all: undefined, one: undefined }, "B does not know the plugins (no init sent)");
     assert.deepEqual(await AdminPagesStore.get("fo"), { status: "ok" });
     assert.deepEqual(await AdminPagesStore.get("gone"), { status: "none" });
-    assert.ok(!fs.existsSync(copyPath("admin-next", "gone")));
-    assert.ok(fs.existsSync(path.join(copyPath("admin-next", "fo"), ".hash")), "re-copied, checked, built");
+    assert.ok(!fs.existsSync(copyPath("admin", "gone")));
+    assert.ok(fs.existsSync(path.join(copyPath("admin", "fo"), ".hash")), "re-copied, checked, built");
 });
 
 test("owner: single process (no cluster) owns; a cluster worker owns only with NUBO_STATIC_OWNER=1; daemon never", () => {
@@ -1424,20 +1474,4 @@ test("upload refuses a scoped package id with a clear message", async () => {
     assert.match(res.body.message, /plugin id must be a plain npm name/);
     assert.deepEqual(created, []);
     assert.deepEqual(fs.readdirSync(Plugin.pluginsFolder), [], "sandbox removed");
-});
-
-test("adminNext turned on after startup: v2 pages are not routed, status none says restart; warned once", async () => {
-    Static.adminNextAtBoot = false;
-    Static.adminNextWarned = false;
-    Common.adminNext = true;
-    const a = v2Plugin("late");
-    await a.initStaticPlugins();
-    await a.adminPagesDone;
-    assert.equal(a.adminPages.status, "none");
-    assert.match(a.adminPages.message, /restart management/);
-    assert.ok(!fs.existsSync(copyPath("admin-next", "late")));
-    assert.equal(Static.adminNextWarned, true);
-    assert.equal(Static.adminNextTurnedOnAtRuntime(), true);
-    Static.adminNextAtBoot = true;
-    assert.equal(Static.adminNextTurnedOnAtRuntime(), false);
 });

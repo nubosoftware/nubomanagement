@@ -1311,6 +1311,19 @@ var apiAccess = function(req, res,next) {
         }
         return;
     }
+    if (objectType === 'recordingVideo') {
+        // signed recording video URL (no admin login: the token is the permission, see recordingVideoToken.js);
+        // authFilterExcludes NOLOGIN_REGEX lets exactly /api/recordingVideo/<token> through the login filters
+        if (req.method == "GET" && arg1 && !arg2) {
+            require('./recordings').getSignedVideo(req,res,arg1);
+        } else {
+            res.writeHead(404, {
+                "Content-Type": "text/plain"
+            });
+            res.end("404 Not found\n");
+        }
+        return;
+    }
     let adminLogin = req.nubodata.adminLogin;
     if (!adminLogin) {
         res.writeHead(403, {
@@ -1638,6 +1651,10 @@ var apiAccess = function(req, res,next) {
         } else if (arg1 && arg2 && req.method == "POST") {
             // prepare video file
             require('./recordings').prepareVideoFile(req,res,arg1,arg2);
+            return;
+        } else if (arg1 && arg2 && req.method == "GET" && req.params.videoUrl) {
+            // signed, short-lived URL of the video for the player (no token in the URL)
+            require('./recordings').getVideoUrl(req,res,arg1,arg2);
             return;
         } else if (arg1 && arg2 && req.method == "GET") {
             // get video file

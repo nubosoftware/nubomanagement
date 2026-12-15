@@ -74,22 +74,23 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
      *   upload (PUT api/plugins) handlers before they send the async "init"; a newly uploaded plugin is listed as a
      *   stub with this status until the process has run its init. Becomes one of the states below when the owner's
      *   init runs. Expires: a pending older than 10 min (init message lost) reads as none.
-     * - building: transient. The plugin's v2 copy is queued, being checked, or waiting for (or in) an admin-next
+     * - building: transient. The plugin's v2 copy is queued, being checked, or waiting for (or in) an admin
      *   build — also when its copy is already up to date but a build of the folder is queued or running.
-     * - ok: final. The plugin's current v2 copy is in the admin-next build that is being served.
+     * - ok: final. The plugin's current v2 copy is in the admin build that is being served.
      * - buildFailed: final. message = the reason (last 20 relevant lines): the plugin's check:plugin output, its own
-     *   build error (found by rebuilding without it), "... timed out after N min", or — when admin-next fails to
+     *   build error (found by rebuilding without it), "... timed out after N min", or — when the admin fails to
      *   build with no plugin to blame (core error) — that build's error, for every plugin whose copy is in it.
-     * - needsMigration: final. Only old (Vue 2, no nubo-admin-plugin.json apiVersion 2) admin pages; they go to
-     *   the old admin.
+     * - needsMigration: final. The plugin's only admin pages are old ones (Vue 2: no nubo-admin-plugin.json with
+     *   apiVersion >= 2). They are refused (SysAid 13821 M6): nothing is copied, a previous copy is removed, and
+     *   the log says "plugin <id>: admin pages use the old (Vue 2) admin API; migrate them (apiVersion 2)". A plugin
+     *   that also lists a v2 admin entry gets its status from that entry (the v1 entry is ignored, info log only).
      * - none: final. No admin entry; the plugin is inactive (not known while inactive: inactive plugins are not
-     *   routed), failed to initialize, or has apiVersion 2 pages while Settings adminNext is off, or was turned on
-     *   after management started (message says so: restart needed).
+     *   routed), or failed to initialize.
      *
      * Init failure at boot: a plugin whose init throws at boot has no static entries, so the startup set-up
-     * (initStaticPluginsAfterRestServerStart) treats its copies in both admin folders as stale: they are removed (the
-     * old admin is rebuilt) and its pages are gone until its next successful init copies them back. A failed re-init
-     * at runtime does not touch the copies and keeps the last status.
+     * (initStaticPluginsAfterRestServerStart) treats its admin copy as stale: it is removed (the admin is rebuilt)
+     * and its pages are gone until its next successful init copies them back. A failed re-init at runtime does not
+     * touch the copies and keeps the last status.
      *
      * Transitions: (any) --activate/upload--> pending --init--> building | needsMigration | none;
      * building --queue done--> ok | buildFailed; (any) --deactivate/delete (init of an inactive plugin)--> none.
@@ -429,26 +430,29 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
                 entries.push({ staticFolder: staticPlugIn.staticFolder, srcPath, route });
             }
             const v2 = entries.find((e) => e.route.admin && e.route.apiVersion >= 2);
-            const hasV1 = entries.some((e) => e.route.admin && e.route.apiVersion < 2);
-            if (v2) {
-                await this.setAdminPages(v2.route.folder ? { status: 'building' } :
-                    { status: 'none', message: v2.route.message || 'The new admin console is off (Settings adminNext)' }, true);
-            } else {
-                await this.setAdminPages({ status: hasV1 ? 'needsMigration' : 'none' }, true);
-            }
-            // a copy left in an admin folder this plugin no longer routes to (upgraded from v1 to v2 only, or to a
-            // version without admin entries or without staticFoldersPlugins): removed (cheap when there is none)
-            const stale = [];
-            for (const dist of [Static.OLD_ADMIN, Static.ADMIN_NEXT]) {
-                if (!entries.some((e) => e.route.admin && e.route.folder === dist)) {
-                    stale.push(dist);
+            const v1 = entries.filter((e) => e.route.admin && e.route.apiVersion < 2);
+            for (const e of v1) {
+                if (v2) {
+                    logger.info(`plugin ${this.id}: old (Vue 2) admin entry ${path.basename(e.srcPath)} ignored; its apiVersion 2 admin entry is used`);
+                } else {
+                    logger.warn(Static.v1LogText(this.id));
                 }
             }
-            const adds = entries.map((e) => Static.addPluginToStaticFolder(e.staticFolder, e.srcPath, this.id, e.route));
+            if (v2) {
+                await this.setAdminPages({ status: 'building' }, true);
+            } else {
+                await this.setAdminPages({ status: v1.length ? 'needsMigration' : 'none' }, true);
+            }
+            // a copy left in the admin when this plugin no longer routes to it (v1 pages only: refused; a version
+            // without admin entries or without staticFoldersPlugins): removed (cheap when there is none)
+            const stale = entries.some((e) => e.route.admin && e.route.folder === Static.ADMIN) ? [] : [Static.ADMIN];
+            // refused (v1) entries are not handed to the folders
+            const routed = entries.filter((e) => e.route.folder);
+            const adds = routed.map((e) => Static.addPluginToStaticFolder(e.staticFolder, e.srcPath, this.id, e.route));
             this.adminPagesDone = Promise.all([Promise.all(adds), Static.removePluginFromFolders(stale, this.id)])
                 .then(([results]) => {
-                    const v2Index = v2 ? entries.indexOf(v2) : -1;
-                    if (v2Index >= 0 && v2.route.folder) {
+                    const v2Index = v2 ? routed.indexOf(v2) : -1;
+                    if (v2Index >= 0) {
                         const r = results[v2Index];
                         logger.info(`plugin ${this.id}: admin pages status: ${r.ok ? 'ok' : 'buildFailed'}`);
                         return this.setAdminPages(r.ok ? { status: 'ok' } : { status: 'buildFailed', message: r.message || 'Build failed' }, true);
@@ -492,7 +496,7 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
             if (owner) {
                 // other workers leave the folders to the owner (it gets the same init / delete message)
                 const Static = require('./staticFolders');
-                // "admin" covers both admin apps (the manifest decided where the copy went); a plugin may declare it twice
+                // a plugin may declare "admin" twice (v1 + v2 entries): one copy, removed once
                 const folders = new Set(this.staticPlugIns.map((staticPlugIn) => staticPlugIn.staticFolder));
                 for (const staticFolder of folders) {
                     Static.removePluginFromStaticFolder(staticFolder,this.id); // do not wait for this
@@ -1748,5 +1752,8 @@ const pluginJsonParser = express.json({ limit: 2000000000 });
         return encrypted;
     }
 }
+
+/** tests: this module's logger */
+Plugin.__logger = logger;
 
 module.exports = Plugin;

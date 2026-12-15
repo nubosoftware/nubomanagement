@@ -7,10 +7,12 @@ mkdir -p ./static-image
 cd ./static-image
 
 # prepare the admin module (nubo-admin and nubo-desktop-client commit package-lock.json: npm ci installs exactly
-# that; vue-demi's postinstall selects its Vue 2 build, so it is the one install script run)
-git clone https://github.com/nubosoftware/nubo-admin.git
-cd ./nubo-admin
-npm ci --ignore-scripts && npm rebuild vue-demi
+# that; vue-demi's postinstall selects its Vue build, so it is the one install script run).
+# NUBO_ADMIN_REF: the nubo-admin branch or tag to build (Dockerfile-mobile ARG; default main)
+git clone --depth 1 --branch "${NUBO_ADMIN_REF:-main}" https://github.com/nubosoftware/nubo-admin.git || exit 1
+cd ./nubo-admin || exit 1
+# a failed install must fail the image build: offline sites can never install the console's packages later
+npm ci --ignore-scripts && npm rebuild vue-demi || exit 1
 cd ..
 
 # prepare the desktop client module
