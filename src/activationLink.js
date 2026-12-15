@@ -13,27 +13,14 @@ const qs = require('qs');
 var eventLog = require('./eventLog.js');
 var EV_CONST = eventLog.EV_CONST;
 const totpLock = require('./totpLock.js');
-var status;
-var msg;
 
 var ActivationLink = {
-    func: activationLink
+    func: activationLink,
+    // In this handler status 0 means success (Common.STATUS_OK is 1 elsewhere): an internal error must not be 0,
+    // or the Message page shows "Internal error" as a success (Common.STATUS_ERROR is 0).
+    STATUS_INTERNAL_ERROR: 1,
 };
 module.exports = ActivationLink;
-
-function returnInternalError(err, res) {
-    status = Common.STATUS_ERROR;
-    // internal error
-    msg = "Internal error";
-    console.error(err.name, err.message);
-    if (res != undefined) {
-        res.send({
-            status: status,
-            message: msg
-        });
-    }
-    return;
-}
 
 function is_mobile(req) {
     var ua = req.header('user-agent');
@@ -121,7 +108,7 @@ function activationLink(req, res, next) {
                 logger.user(email);
                 cb();
             }).catch(err => {
-                status = Common.STATUS_ERROR;
+                status = ActivationLink.STATUS_INTERNAL_ERROR;
                 msg = "Internal error";
                 logger.info("Activation.findAll error:"+ err);
                 cb(err);
@@ -201,7 +188,7 @@ function activationLink(req, res, next) {
                                 });*/
                                 cb(msg); // return error to stop the standard activation process
                             }).catch(function (err) {
-                                status = Common.STATUS_ERROR;
+                                status = ActivationLink.STATUS_INTERNAL_ERROR;
                                 msg = "Internal error";
                                 logger.info("Activation.update error:", err);
                                 cb(err);
@@ -227,7 +214,7 @@ function activationLink(req, res, next) {
                         msg = "Approved !";
                         cb(msg); // return error to stop the standard activation process
                     }).catch(function (err) {
-                        status = Common.STATUS_ERROR;
+                        status = ActivationLink.STATUS_INTERNAL_ERROR;
                         msg = "Internal error";
                         logger.info("Activation.update error:", err);
                         cb(err);
@@ -249,7 +236,7 @@ function activationLink(req, res, next) {
                         msg = "Approved !";
                         cb(msg); // return error to stop the standard activation process
                     }).catch(function (err) {
-                        status = Common.STATUS_ERROR;
+                        status = ActivationLink.STATUS_INTERNAL_ERROR;
                         msg = "Internal error";
                         logger.info("Activation.update error:", err);
                         cb(err);
@@ -270,7 +257,7 @@ function activationLink(req, res, next) {
                         msg = locale.getValue("adminDeviceActivated");
                         cb(msg); // return error to stop the standard activation process
                     }).catch(function (err) {
-                        status = Common.STATUS_ERROR;
+                        status = ActivationLink.STATUS_INTERNAL_ERROR;
                         msg = "Internal error";
                         logger.info("Activation.update error:", err);
                         cb(err);
@@ -291,7 +278,7 @@ function activationLink(req, res, next) {
                             msg = locale.getValue("adminResetActivated");
                             cb(msg); // return error to stop the standard activation process
                         }).catch(function (err) {
-                            status = Common.STATUS_ERROR;
+                            status = ActivationLink.STATUS_INTERNAL_ERROR;
                             msg = "Internal error";
                             logger.info("Activation.update error:", err);
                             cb(err);
@@ -313,7 +300,7 @@ function activationLink(req, res, next) {
                     eventLog.createEvent(EV_CONST.EV_ACCOUNT_UNLOCKED, email, maindomain, unlockInfo, EV_CONST.INFO);
                     cb(msg);
                 }).catch(function (err) {
-                    status = Common.STATUS_ERROR;
+                    status = ActivationLink.STATUS_INTERNAL_ERROR;
                     msg = "Internal error";
                     logger.error("Could not unlock account: " + err);
                     cb(err);
@@ -350,7 +337,7 @@ function activationLink(req, res, next) {
                     oldUserDevice = results[0];
                     cb();
                 }).catch(function (err) {
-                    status = Common.STATUS_ERROR;
+                    status = ActivationLink.STATUS_INTERNAL_ERROR;
                     msg = "Internal error";
                     logger.info("UserDevices.findAll error:", err);
                     cb(err);
@@ -377,7 +364,7 @@ function activationLink(req, res, next) {
                     // try to find new local number and change email to that number
                     findLocalNumber(1,(err,newLocalNumber) => {
                         if (err) {
-                            status = Common.STATUS_ERROR;
+                            status = ActivationLink.STATUS_INTERNAL_ERROR;
                             msg = "Internal error";
                             logger.info("Cannot find local number to assign to masked user activatio: "+ err);
                             cb(err);
@@ -397,7 +384,7 @@ function activationLink(req, res, next) {
             //1. create user in db (if necessary)
             userUtils.createOrReturnUserAndDomain(email, logger, function (err, obj) {
                 if (err) {
-                    status = Common.STATUS_ERROR;
+                    status = ActivationLink.STATUS_INTERNAL_ERROR;
                     msg = "Internal error";
                     logger.info("userUtils.createOrReturnUserAndDomain error:", err);
                     cb(err);
@@ -437,7 +424,7 @@ function activationLink(req, res, next) {
                     msg = "Device activated !";
                     cb();
                 }).catch(function (err) {
-                    status = Common.STATUS_ERROR;
+                    status = ActivationLink.STATUS_INTERNAL_ERROR;
                     msg = "Internal error";
                     logger.info("Activation.update error:", err);
                     cb(err);
@@ -499,7 +486,7 @@ function activationLink(req, res, next) {
             }).complete(function (err, results) {
                 if (!!err) {
                     //returnInternalError(err);
-                    status = Common.STATUS_ERROR;
+                    status = ActivationLink.STATUS_INTERNAL_ERROR;
                     msg = "Internal error";
                     logger.info("UserDevices.findAll error:", err);
                     cb(err);
@@ -536,7 +523,7 @@ function activationLink(req, res, next) {
                     logger.info("user_devices created: device " + deviceid + " added to user: " + email);
                     cb();
                 }).catch(function (err) {
-                    status = Common.STATUS_ERROR;
+                    status = ActivationLink.STATUS_INTERNAL_ERROR;
                     msg = "Internal error";
                     logger.info("UserDevices.create error:", err);
                     cb(err);
@@ -585,7 +572,7 @@ function activationLink(req, res, next) {
                         }
                         cb();
                     }).catch(function (err) {
-                        status = Common.STATUS_ERROR;
+                        status = ActivationLink.STATUS_INTERNAL_ERROR;
                         msg = "Internal error";
                         logger.info("UserDevices.update error:", err);
                         cb(err);
