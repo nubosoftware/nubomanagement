@@ -7,7 +7,7 @@ const Common = require('./common.js');
  * Which process owns the static folders (SysAid 13821 M5).
  *
  * Exactly one process per management installation does static-folder work: staging plugin copies, copying them into
- * and removing them from src/plugins, check:plugin, builds of the old admin, admin-next and desktop, and the startup
+ * and removing them from src/plugins, check:plugin, builds of the admin and desktop, and the startup
  * cleanup of staged / unbuilt copies. Every other REST worker serves the built folders, takes the REST requests and
  * reads the admin pages status from the shared store (adminPagesStore.js); the work reaches the owner through the
  * Redis "plugin" channel (Plugin.sendMessage: init / delete), which every process subscribes to.
