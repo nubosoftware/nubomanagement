@@ -51,6 +51,7 @@ RUN mkdir -p /etc/.nubo/ && \
 # copy files to target dir
 RUN mkdir -p ${TARGET_DIR}
 COPY package.json ${TARGET_DIR}/.
+COPY package-lock.json ${TARGET_DIR}/.
 COPY webpack.config.js ${TARGET_DIR}/.
 ADD src ${TARGET_DIR}/src
 ADD nubo-management-enterprise ${TARGET_DIR}/nubo-management-enterprise
