@@ -8,7 +8,7 @@ var http = require('http');
 var accesslog = require('accesslog');
 var _ = require('underscore');
 var expressCompat = require('./expressCompat');
-const { redactMessage, redactUrlMiddleware } = require('./redactUrl');
+const { redactMessage, redactUrlMiddleware, redactAccessLog } = require('./redactUrl');
 var expressShutdown = require('./expressShutdown');
 
 
@@ -51,6 +51,8 @@ var filterModule;
 var frontEndService;
 //===============================================================
 
+// the access log never records adminLoginToken / entraIdToken values or a whole signed recording video token
+redactAccessLog(accesslog);
 var accesslogger = accesslog({
     path : './log/access_log.log'
 });

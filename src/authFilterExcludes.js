@@ -206,7 +206,9 @@ var excludeList = {
         '/checkStatus': 1,
         '/receiveSMS': 1,
     },
-    'NOLOGIN_REGEX': /^\/appstore\/|^\/html\/|^\/api\/plugin\/|^\/client\/|^\/entra\/crl\//,
+    // /api/recordingVideo/<token>: signed recording video URL (SysAid 13821 M7); the token is checked by the
+    // handler (recordingVideoToken.js). One path segment only: nothing else under /api skips the login filters.
+    'NOLOGIN_REGEX': /^\/appstore\/|^\/html\/|^\/api\/plugin\/|^\/client\/|^\/entra\/crl\/|^\/api\/recordingVideo\/[A-Za-z0-9_.-]+$/,
     // Plugin public routes authenticate their callers themselves (api keys,
     // signed tokens), and are called directly by internal services (platform)
     // that hold no frontend credentials - so they are exempt from FRONTEND_AUTH
