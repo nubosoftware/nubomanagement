@@ -31,7 +31,8 @@ const StaticOwner = require('./staticOwner.js');
         {
             src: 'nubo-admin',
             dist: 'admin',
-            // the new admin app lives in nubo-admin/next and is built separately
+            // a leftover nubo-admin/next (the 13821 preview, labil2 only) is not part of the console: kept out of
+            // the source hash for one release
             exclude: ['next']
         },
         {
@@ -39,23 +40,15 @@ const StaticOwner = require('./staticOwner.js');
             dist: 'desktop'
         }
     ];
-    static adminNextFolder = { src: 'nubo-admin/next', dist: 'admin-next' };
 
     /**
-     * Folders to build and serve: the defaults, plus admin-next when Settings.json has adminNext: true
+     * Folders to build and serve. A stale "adminNext" in Settings.json is ignored (SysAid 13821 M6: one admin).
      */
     static folderList() {
-        const list = [...Static.defaultFolders];
-        if (Common.adminNext === true) {
-            list.push(Static.adminNextFolder);
-        }
-        return list;
+        return [...Static.defaultFolders];
     }
 
     static moduleLoaded = false;
-    /** Settings adminNext when the module was loaded (null: not loaded): admin-next exists only if it was on */
-    static adminNextAtBoot = null;
-    static adminNextWarned = false;
     static folders = {};
     static srcRootFolder;
     static staticFolder;
@@ -161,11 +154,40 @@ const StaticOwner = require('./staticOwner.js');
         await this.ensureNodeModules(env);
         let {stdout , stderr} = await Static.execWithTimeout("npm run build", "npm",["run","build"],{  cwd: this.srcPath, env}, Static.BUILD_TIMEOUT_MS);
         logger.info(`${this.tag} buildFolder. stdout: ${stdout}, stderr: ${stderr}`);
-        // copy builded dist to dist folder
-        await fs.mkdir(this.distPath,{recursive: true});
-        const builtPath = path.join(this.srcPath,"dist");
-        await commonUtils.execCmd('cp',["-aT",builtPath,this.distPath]);
+        await this.installBuild(path.join(this.srcPath,"dist"));
         logger.info(`${this.tag} buildFolder. Folder built.`);
+    }
+
+    /**
+     * Replace the served folder with a build: copy it next to the dist folder, then swap the two, so files of an
+     * older build (e.g. the Vue 2 admin's hashed assets) do not stay behind and there is no moment without an
+     * index.html (only between the two renames). The dist .hash is written afterwards (writeDistHash).
+     * @param {string} builtPath - the build output (npm run build's dist)
+     */
+    async installBuild(builtPath) {
+        const parent = path.dirname(this.distPath);
+        const base = path.basename(this.distPath);
+        const next = path.join(parent, `.${base}.new`);
+        const old = path.join(parent, `.${base}.old`);
+        await fs.mkdir(parent, { recursive: true });
+        await fs.rm(next, { recursive: true, force: true });
+        await fs.rm(old, { recursive: true, force: true });
+        await commonUtils.execCmd('cp', ["-aT", builtPath, next]);
+        if (await Static.fileExists(this.distPath)) {
+            await fs.rename(this.distPath, old);
+        }
+        try {
+            await fs.rename(next, this.distPath);
+        } catch (err) {
+            // put the previous build back
+            if (await Static.fileExists(old)) {
+                await fs.rename(old, this.distPath).catch(() => {});
+            }
+            throw err;
+        }
+        await fs.rm(old, { recursive: true, force: true }).catch((err) => {
+            logger.warn(`${this.tag} cannot remove the previous build ${old}: ${err}`);
+        });
     }
 
     /**
@@ -262,7 +284,6 @@ const StaticOwner = require('./staticOwner.js');
             Static.webServer = new nodestatic.Server(Static.staticFolder, {
                 cache: 3600
             });
-            Static.adminNextAtBoot = Common.adminNext === true;
             if (!StaticOwner.isOwnerProcess()) {
                 // another worker builds the folders and changes src/plugins: this one only serves them
                 logger.info(`[Static:moduleInit] static folders are built by the owner process (${StaticOwner.ENV}); serving only`);
@@ -276,11 +297,14 @@ const StaticOwner = require('./staticOwner.js');
             await fs.rm(path.join(Static.srcRootFolder, Static.STAGING), { recursive: true, force: true }).catch((err) => {
                 logger.warn(`[Static:moduleInit] cannot clean the plugin staging folder: ${err}`);
             });
-            const adminNextDef = Static.adminNextFolder;
-            // admin-next may need npm ci + a build: never hold up moduleLoaded (plugin installs into the old admin) for it
+            // the preview build of SysAid 13821 (served at /html/admin-next/ until M6): gone with the one admin
+            await fs.rm(path.join(Static.staticFolder, 'html', Static.ADMIN_NEXT_LEFTOVER), { recursive: true, force: true }).catch((err) => {
+                logger.warn(`[Static:moduleInit] cannot remove the old admin-next build: ${err}`);
+            });
+            // the admin may need npm ci + checks + a build: never hold up moduleLoaded for it
             const defs = Static.folderList();
-            const background = defs.filter((def) => def.dist === adminNextDef.dist);
-            for (const def of defs.filter((def) => def.dist !== adminNextDef.dist)) {
+            const background = defs.filter((def) => def.dist === Static.ADMIN);
+            for (const def of defs.filter((def) => def.dist !== Static.ADMIN)) {
                 let folder = new Static(def.src,def.dist,def.exclude);
                 Static.folders[def.dist] = folder;
                 await folder.init();
@@ -293,7 +317,7 @@ const StaticOwner = require('./staticOwner.js');
                 event.notify();
             }
 
-            // build the new admin in the background; init() logs errors and sets STATIC_STATUS_ERROR
+            // build the admin in the background; init() logs errors and sets STATIC_STATUS_ERROR
             for (const def of background) {
                 let folder = new Static(def.src,def.dist,def.exclude);
                 Static.folders[def.dist] = folder;
@@ -325,7 +349,7 @@ const StaticOwner = require('./staticOwner.js');
 
 
     /**
-     * Wait until the module is loaded. The old admin (and desktop) build at boot can take minutes, so wait in
+     * Wait until the module is loaded. The desktop build at boot can take minutes, so wait in
      * slices of MODULE_WAIT_SLICE_MS (logging each one) up to MODULE_WAIT_SLICES slices instead of giving up after 30 s.
      * @param {string} tag - log prefix
      * @returns true if the module is loaded
@@ -343,8 +367,10 @@ const StaticOwner = require('./staticOwner.js');
     static MODULE_WAIT_SLICE_MS = 30000;
     static MODULE_WAIT_SLICES = 60;
 
-    static OLD_ADMIN = 'admin';
-    static ADMIN_NEXT = 'admin-next';
+    static ADMIN = 'admin';
+    /** static/html/<this>: the preview build left by SysAid 13821 before M6; removed at startup */
+    static ADMIN_NEXT_LEFTOVER = 'admin-next';
+    static V1_MESSAGE = 'Admin pages use the old (Vue 2) admin API; migrate them (apiVersion 2)';
     static ADMIN_MANIFEST = 'nubo-admin-plugin.json';
     static ERROR_LINES = 20;
     static CHECK_TIMEOUT_MS = 5 * 60 * 1000; // npm run check:plugin
@@ -377,42 +403,29 @@ const StaticOwner = require('./staticOwner.js');
 
     /**
      * Decide which static folder receives a plugin's static entry.
-     * Entries declared as "admin" are routed by their manifest: apiVersion >= 2 -> admin-next (only when Settings
-     * adminNext is on, else not installed: folder null), otherwise the old admin app.
+     * Entries declared as "admin" are routed by their manifest: apiVersion >= 2 -> the admin; otherwise (no or an
+     * invalid manifest, apiVersion < 2: the old Vue 2 admin API) refused: folder null, nothing is copied.
      * @param {string} staticFolder - the folder the plugin declared
      * @param {string} srcPath
      * @param {string} pluginId
-     * @returns {Promise<{folder: string|null, admin: boolean, apiVersion: number}>}
+     * @returns {Promise<{folder: string|null, admin: boolean, apiVersion: number, message?: string}>}
      */
     static async routeStaticPlugin(staticFolder, srcPath, pluginId) {
-        if (staticFolder !== Static.OLD_ADMIN) {
+        if (staticFolder !== Static.ADMIN) {
             return { folder: staticFolder, admin: false, apiVersion: 1 };
         }
         const manifest = await Static.readAdminManifest(srcPath, pluginId);
         if (manifest && manifest.apiVersion >= 2) {
-            if (Common.adminNext === true && Static.adminNextTurnedOnAtRuntime()) {
-                return { folder: null, admin: true, apiVersion: manifest.apiVersion, message: Static.RESTART_MESSAGE };
-            }
-            return { folder: Common.adminNext === true ? Static.ADMIN_NEXT : null, admin: true, apiVersion: manifest.apiVersion };
+            return { folder: Static.ADMIN, admin: true, apiVersion: manifest.apiVersion };
         }
-        return { folder: Static.OLD_ADMIN, admin: true, apiVersion: 1 };
+        return { folder: null, admin: true, apiVersion: 1, message: Static.V1_MESSAGE };
     }
 
-    static RESTART_MESSAGE = 'The new admin console was turned on (Settings adminNext) after management started: restart management to build it';
-
     /**
-     * Settings adminNext is on now but was off when the module loaded: the admin-next folder does not exist until
-     * management restarts. Logs a warning once.
+     * The log line of a refused v1 admin entry (design §6.5)
      */
-    static adminNextTurnedOnAtRuntime() {
-        if (Common.adminNext !== true || Static.adminNextAtBoot !== false) {
-            return false;
-        }
-        if (!Static.adminNextWarned) {
-            Static.adminNextWarned = true;
-            logger.warn(`[Static] Settings adminNext was turned on while management runs: the new admin console (admin-next) is built only at startup; restart management`);
-        }
-        return true;
+    static v1LogText(pluginId) {
+        return `plugin ${pluginId}: admin pages use the old (Vue 2) admin API; migrate them (apiVersion 2)`;
     }
 
     /**
@@ -474,13 +487,63 @@ const StaticOwner = require('./staticOwner.js');
     }
 
     /**
-     * Run npm ci in admin-next when node_modules is missing
+     * Run npm ci in the admin when node_modules is missing, or stale versus package-lock.json (see
+     * nodeModulesStale: an upgraded site can carry the Vue 2 admin's node_modules)
      */
     async ensureNodeModules(env) {
-        if (this.src === Static.adminNextFolder.src && !await Static.fileExists(path.join(this.srcPath,"node_modules"))) {
-            logger.info(`${this.tag} buildFolder. node_modules missing, running npm ci...`);
+        if (this.dist !== Static.ADMIN) {
+            return;
+        }
+        const reason = await Static.nodeModulesStale(this.srcPath);
+        if (reason) {
+            logger.info(`${this.tag} buildFolder. ${reason}, running npm ci...`);
             await Static.execWithTimeout("npm ci", "npm",["ci"],{  cwd: this.srcPath, env}, Static.BUILD_TIMEOUT_MS);
         }
+    }
+
+    /**
+     * Does folder need npm ci: node_modules missing, or (when the folder has a package-lock.json) its
+     * node_modules/.package-lock.json (written by npm ci / install) missing or not matching the lock: every
+     * installed package must be in the lock with the same version, and every package of the lock that is not
+     * optional (platform-specific bindings are optional and not installed) must be installed with that version.
+     * @param {string} folder
+     * @returns {Promise<string|null>} the reason, or null when node_modules is up to date
+     */
+    static async nodeModulesStale(folder) {
+        const nm = path.join(folder, "node_modules");
+        if (!await Static.fileExists(nm)) {
+            return "node_modules missing";
+        }
+        let lock;
+        try {
+            lock = JSON.parse(await fs.readFile(path.join(folder, "package-lock.json"), "utf-8"));
+        } catch (err) {
+            // no (readable) lock: nothing to compare with; npm ci could not run either
+            return null;
+        }
+        let hidden;
+        try {
+            hidden = JSON.parse(await fs.readFile(path.join(nm, ".package-lock.json"), "utf-8"));
+        } catch (err) {
+            return "node_modules has no .package-lock.json (not installed by npm ci)";
+        }
+        const want = (lock && lock.packages) || {};
+        const have = (hidden && hidden.packages) || {};
+        for (const [key, pkg] of Object.entries(have)) {
+            const w = want[key];
+            if (!w || w.version !== pkg.version) {
+                return `node_modules is stale (${key} ${pkg.version} is not in package-lock.json)`;
+            }
+        }
+        for (const [key, pkg] of Object.entries(want)) {
+            if (key === "" || !key.startsWith("node_modules/") || pkg.optional) {
+                continue;
+            }
+            if (!have[key]) {
+                return `node_modules is stale (${key} missing)`;
+            }
+        }
+        return null;
     }
 
     /**
@@ -496,7 +559,7 @@ const StaticOwner = require('./staticOwner.js');
     }
 
     /**
-     * Isolated check of one plugin's pages (admin-next): npm run check:plugin -- <pluginId>.
+     * Isolated check of one plugin's pages (admin): npm run check:plugin -- <pluginId>.
      * Skipped (ok) when the app has no check:plugin script. Never throws.
      * @returns {Promise<{ok: boolean, skipped?: boolean, message?: string}>}
      */
@@ -531,7 +594,7 @@ const StaticOwner = require('./staticOwner.js');
     // Every change of src/plugins (a copy moved in, a copy removed) and every build of this folder happens inside
     // the queue's drain loop, one batch at a time, so a build or a check never sees a copy that is being written
     // or removed. A new copy is first staged outside src (stageCopy, slow and done outside the queue), then moved
-    // in by the drain, checked there (admin-next: npm run check:plugin) before any build runs, and removed again
+    // in by the drain, checked there (admin: npm run check:plugin) before any build runs, and removed again
     // when its check fails. A plugin copy's .hash is written only once a build that includes it succeeded.
     //
     // Requests made while a batch runs coalesce into the next batch ("latest wins" per plugin id).
@@ -559,7 +622,7 @@ const StaticOwner = require('./staticOwner.js');
      * @param {string} pluginId
      * @param {string} stage - staged copy, moved into src/plugins by the drain loop
      * @param {string} hash - hash of the plugin's source folder (written as the copy's .hash after a good build)
-     * @param {boolean} check - run check:plugin before any build includes the copy (admin-next)
+     * @param {boolean} check - run check:plugin before any build includes the copy (admin)
      * @returns {Promise<{ok: boolean, message?: string}>} the plugin's state once its batch is done (stateOf)
      */
     queueAdd(pluginId, stage, hash, check) {
@@ -767,9 +830,11 @@ const StaticOwner = require('./staticOwner.js');
     }
 
     /**
-     * Once per folder, before its first batch: read the plugin copies in src/plugins, remove (admin-next) any copy
+     * Once per folder, before its first batch: read the plugin copies in src/plugins, remove (admin) any copy
      * without a .hash (it never was in a successful build, so it may be unchecked or partial: the plugin's next
-     * init copies and checks it again), and decide whether the init build is needed.
+     * init copies and checks it again) and any copy without an apiVersion >= 2 manifest (an old Vue 2 copy left by
+     * an upgrade, or of a plugin that is no longer installed: it breaks the build), and decide whether the init
+     * build is needed.
      */
     async _startup() {
         if (this._started) {
@@ -793,10 +858,18 @@ const StaticOwner = require('./staticOwner.js');
             } catch (err) {
                 hash = null;
             }
-            if (!hash && this.dist === Static.ADMIN_NEXT) {
-                logger.warn(`${this.tag} the copy of plugin ${entry.name} has no .hash (it never was in a successful build); removing it until the plugin is checked again`);
-                await fs.rm(path.join(dir, entry.name), { recursive: true, force: true });
-                continue;
+            if (this.dist === Static.ADMIN) {
+                if (!hash) {
+                    logger.warn(`${this.tag} the copy of plugin ${entry.name} has no .hash (it never was in a successful build); removing it until the plugin is checked again`);
+                    await fs.rm(path.join(dir, entry.name), { recursive: true, force: true });
+                    continue;
+                }
+                const manifest = await Static.readAdminManifest(path.join(dir, entry.name), entry.name);
+                if (!manifest || !(manifest.apiVersion >= 2)) {
+                    logger.warn(`${this.tag} the copy of plugin ${entry.name} has no apiVersion 2 ${Static.ADMIN_MANIFEST} (old Vue 2 admin pages); removing it`);
+                    await fs.rm(path.join(dir, entry.name), { recursive: true, force: true });
+                    continue;
+                }
             }
             tree.set(entry.name, { hash, committed: !!hash });
         }
@@ -816,7 +889,7 @@ const StaticOwner = require('./staticOwner.js');
 
     /**
      * One batch: removals, then new copies moved in (and checked), then one build when anything changed.
-     * A failed admin-next build is attributed (_attribute); the old admin keeps the copies (without .hash, so the
+     * A failed admin build is attributed (_attribute); other folders keep the copies (without .hash, so the
      * next add retries).
      * @returns {Promise<{ok: boolean, message?: string}>}
      */
@@ -869,7 +942,7 @@ const StaticOwner = require('./staticOwner.js');
             return { ok: true };
         }
         const r = await this._tryBuild();
-        if (r.ok || this.dist !== Static.ADMIN_NEXT) {
+        if (r.ok || this.dist !== Static.ADMIN) {
             return r;
         }
         return await this._attribute(added, r.message);
@@ -918,7 +991,7 @@ const StaticOwner = require('./staticOwner.js');
     }
 
     /**
-     * An admin-next build failed. Find the plugins that caused it, never blaming one that did not:
+     * An admin build failed. Find the plugins that caused it, never blaming one that did not:
      * 1. hold this batch's new copies out of src/plugins and build without them;
      * 2. if that fails too, check every remaining copy (a core change can break a copy that passed before),
      *    remove the failing ones (blamed with their check output) and build again;
@@ -1006,8 +1079,9 @@ const StaticOwner = require('./staticOwner.js');
      * Add or update a plugin to a static folder
      * The static folder will be rebuilt if any file added or changed.
      * An "admin" entry is routed by its nubo-admin-plugin.json (see routeStaticPlugin).
-     * A changed plugin folder is staged outside src and moved in by the build queue; admin-next checks it there
-     * before any build includes it.
+     * A changed plugin folder is staged outside src and moved in by the build queue; the admin checks it there
+     * before any build includes it. A v1 admin entry (route.folder null) is refused: nothing is copied (the
+     * caller, Plugin#initStaticPlugins, removes a previous copy).
      * @param {*} staticFolder - the folder the plugin declared
      * @param {*} srcPath
      * @param {*} pluginName - the plugin id
@@ -1023,12 +1097,9 @@ const StaticOwner = require('./staticOwner.js');
         const res = { folder: route.folder, admin: route.admin, apiVersion: route.apiVersion, ok: false };
         try {
             logger.info(`${tag} adding plugin ${pluginName} to static folder ${staticFolder}, srcPath: ${srcPath}`);
-            if (route.admin && route.apiVersion < 2) {
-                logger.warn(`plugin ${pluginName}: admin pages use the old (Vue 2) admin API; migrate them (apiVersion 2)`);
-            }
             if (!route.folder) {
-                logger.info(`plugin ${pluginName}: apiVersion 2 admin pages not installed: ${route.message || 'the new admin console is off (Settings adminNext)'}`);
-                res.message = route.message || "The new admin console is off (Settings adminNext)";
+                logger.warn(Static.v1LogText(pluginName));
+                res.message = route.message || Static.V1_MESSAGE;
                 return res;
             }
             if (!StaticOwner.isOwnerProcess()) {
@@ -1061,8 +1132,8 @@ const StaticOwner = require('./staticOwner.js');
                 return Object.assign(res, r, { upToDate: true });
             }
             const stage = await folder.stageCopy(pluginName, srcPath);
-            // the queue moves it into src/plugins, checks it (admin-next) and rebuilds
-            const r = await folder.queueAdd(pluginName, stage, newPluginHash, route.folder === Static.ADMIN_NEXT);
+            // the queue moves it into src/plugins, checks it (admin) and rebuilds
+            const r = await folder.queueAdd(pluginName, stage, newPluginHash, route.folder === Static.ADMIN);
             Object.assign(res, r);
             if (r.ok) {
                 logger.info(`${tag} plugin ${pluginName} added to static folder ${route.folder}`);
@@ -1080,14 +1151,12 @@ const StaticOwner = require('./staticOwner.js');
     }
 
     /**
-     * Remove a plugin from a static folder. For "admin" both the old admin and admin-next are checked (the
-     * manifest decides where the copy went). A folder is rebuilt only when it held the plugin.
+     * Remove a plugin from a static folder. A folder is rebuilt only when it held the plugin.
      * @param {*} staticFolder - the folder the plugin declared
      * @param {*} pluginName
      */
     static async removePluginFromStaticFolder(staticFolder,pluginName) {
-        const dists = staticFolder === Static.OLD_ADMIN ? [Static.OLD_ADMIN, Static.ADMIN_NEXT] : [staticFolder];
-        await Static.removePluginFromFolders(dists, pluginName);
+        await Static.removePluginFromFolders([staticFolder], pluginName);
     }
 
     /**
@@ -1144,6 +1213,21 @@ const StaticOwner = require('./staticOwner.js');
             res.end("500 Internal Server Error\n");
             return;
         }
+        const page = Static.noCachePage(req.url);
+        if (page) {
+            // the admin's index.html (and other pages) name the hashed assets of the current build: always revalidate,
+            // so a browser never runs an old build after an upgrade (hashed assets keep cache: 3600)
+            Static.webServer.serveFile(page, 200, { 'cache-control': 'no-cache' }, req, res).on('error', (err) => {
+                logger.error("[Static] Error serving static url " + req.url + " - " + (err && err.message));
+                if (!res.headersSent) {
+                    res.writeHead(404, {
+                        "Content-Type": "text/plain"
+                    });
+                }
+                res.end("404 Not Found\n");
+            });
+            return;
+        }
         Static.webServer.serve(req, res, (err, result) => {
             if (err) {
                 logger.error("[Static] Error serving static url " + req.url + " - " + err.message);
@@ -1157,6 +1241,36 @@ const StaticOwner = require('./staticOwner.js');
         });
 
     }
+
+    /**
+     * The file to serve with Cache-Control: no-cache for this URL: an HTML page of the admin (/html/admin/ is its
+     * index.html), else null
+     * @param {string} reqUrl
+     * @returns {string|null} path below the static folder
+     */
+    static noCachePage(reqUrl) {
+        let pathname;
+        try {
+            pathname = decodeURI(String(reqUrl || '').split('?')[0].split('#')[0]);
+        } catch (err) {
+            return null;
+        }
+        const prefix = `/html/${Static.ADMIN}/`;
+        if (!pathname.startsWith(prefix) || pathname.includes('\0')) {
+            return null;
+        }
+        const rel = pathname.substring(prefix.length);
+        if (rel === '') {
+            return `${prefix}index.html`;
+        }
+        if (!rel.endsWith('.html') || rel.split('/').some((part) => part === '..' || part === '.')) {
+            return null;
+        }
+        return pathname;
+    }
 }
+
+/** tests: this module's logger */
+Static.__logger = logger;
 
 module.exports = Static;
