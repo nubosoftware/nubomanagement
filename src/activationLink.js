@@ -612,6 +612,11 @@ function activationLink(req, res, next) {
             });
         }
         if (!isControlPanel) {
+            // devices keep the exact pre-M6 reply for an internal error (status 0, i.e. the success shape): changing what
+            // client apps receive is out of the M6 scope (follow-up); only the admin console's Message redirect changed
+            if (status === ActivationLink.STATUS_INTERNAL_ERROR && msg === "Internal error") {
+                status = Common.STATUS_ERROR;
+            }
             if (status === 0) {
                 res.send({
                     status: status,

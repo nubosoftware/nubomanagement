@@ -67,7 +67,7 @@ test("activation link: Internal error redirects to Message with a non-zero statu
     }
 });
 
-test("activation link (device, JSON): Internal error is reported with a non-zero status too", async () => {
+test("activation link (device, JSON): an internal error keeps the pre-M6 reply (status 0; client apps unchanged in M6)", async () => {
     const saved = { db: Common.db };
     Common.db = Object.assign({}, Common.db, {
         Activation: { findAll: () => Promise.reject(new Error("db down")) },
@@ -76,8 +76,9 @@ test("activation link (device, JSON): Internal error is reported with a non-zero
         const r = await new Promise((resolve) => {
             ActivationLink.func({ params: { token: "x" }, header: () => "" }, { send: resolve });
         });
-        assert.deepEqual(r, { status: ActivationLink.STATUS_INTERNAL_ERROR, message: "Internal error" });
-        assert.notEqual(r.status, 0);
+        // pre-M6 shape: status 0 takes the success branch (deviceType, email; both undefined here)
+        assert.deepEqual(r, { status: 0, message: "Internal error", deviceType: undefined, email: undefined });
+        assert.equal(Common.STATUS_ERROR, 0);
     } finally {
         Common.db = saved.db;
     }
