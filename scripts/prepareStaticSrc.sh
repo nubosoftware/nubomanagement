@@ -11,7 +11,8 @@ cd ./static-image
 # NUBO_ADMIN_REF: the nubo-admin branch or tag to build (Dockerfile-mobile ARG; default main)
 git clone --depth 1 --branch "${NUBO_ADMIN_REF:-main}" https://github.com/nubosoftware/nubo-admin.git || exit 1
 cd ./nubo-admin || exit 1
-npm ci --ignore-scripts && npm rebuild vue-demi
+# a failed install must fail the image build: offline sites can never install the console's packages later
+npm ci --ignore-scripts && npm rebuild vue-demi || exit 1
 cd ..
 
 # prepare the desktop client module
