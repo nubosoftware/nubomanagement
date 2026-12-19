@@ -15,7 +15,8 @@
 const PACKAGE_RE = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/;
 const MAX_NAME = 255;
 // same email rule as ControlPanel/addProfile.js (EMAIL_SIZE there is also 255)
-const EMAIL_RE = /^(([^<>()[\]\\.,;:\s@\"]+(\.[^<>()[\]\\.,;:\s@\"]+)*)|(\".+\"))@((\[[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\])|(([a-zA-Z\-0-9]+\.)+[a-zA-Z]{2,}))$/;
+/** C0 controls and DEL: never part of an email Nubo stores. */
+const CONTROL_RE = /[\u0000-\u001f\u007f]/;
 // same rule as the mobile module's buildWebApp: the org name ends up in file paths and build arguments
 const DOMAIN_RE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,253}$/;
 
@@ -56,11 +57,15 @@ function checkPackageName(value) {
     return value;
 }
 
-/** emails: array of valid email addresses (may be empty). */
+/**
+ * emails: array (may be empty) of 1-255 character strings without control characters. Not an address syntax check: the
+ * values are user_apps emails (synced, IDN, no TLD, ...) used only as bound DB parameters and helper inputs, and one odd
+ * value must never block the whole call.
+ */
 function checkEmails(emails) {
     if (!Array.isArray(emails)) throw invalid("emails");
     for (const e of emails) {
-        if (typeof e !== 'string' || e.length > MAX_NAME || !EMAIL_RE.test(e)) throw invalid("emails");
+        if (typeof e !== 'string' || e.length === 0 || e.length > MAX_NAME || CONTROL_RE.test(e)) throw invalid("emails");
     }
     return emails.slice();
 }
