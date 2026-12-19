@@ -29,6 +29,8 @@ function defaultDeps() {
         // (emails, packageNames, domain, callback): the admin API's per-user uninstall, for private apps
         deleteAppFromProfilesInternal: (emails, pkgs, domain, cb) => require('./ControlPanel/deleteAppFromProfiles.js')
             .deleteAppFromProfilesInternal(emails, pkgs, domain, require('./ControlPanel/addAppsToProfiles.js').IS_PRIVATE_APP_TRUE, cb),
+        // DB-only: user_apps rows of these emails for this package in this org
+        deleteUserAppRows: (emails, pkg, domain) => Common.db.UserApps.destroy({ where: { email: emails, packagename: pkg, maindomain: domain } }),
         // org domain of a user, or null when there is no such user
         getUserDomain: (email) => new Promise((resolve) => require('./user.js').getUserDomain(email, resolve)),
         deleteAppFromDB: (...a) => require('./ControlPanel/deleteApp.js').deleteAppFromDB(...a),
@@ -172,37 +174,50 @@ function createApps(injected) {
     }
 
     /**
-     * Unassign an app from users (user_apps, the per-user assignment the console's Profiles tab edits), through
-     * the admin API's own per-user uninstall, so the user's devices follow. Users without the app are a no-op.
-     * Every email must be a user of `maindomain` (the helper's device step looks users up by email only), else the
-     * whole call is rejected before anything changes. Not atomic: the helper stops at the first failing user and
-     * earlier users stay unassigned; it is safe to retry the whole call.
+     * Unassign an app from users (user_apps, the per-user assignment the console's Profiles tab edits). Two paths,
+     * by who the email is:
+     * - a user of `maindomain`: the admin API's own per-user uninstall, so the user's devices follow;
+     * - anyone else (no users row, or a user of another org): only their user_apps rows for this package and this
+     *   org are deleted (stale rows must not block removing the app). No device step: the helper looks activations
+     *   up by email only, so another org's devices are never touched.
+     * Users without the app are a no-op. Not atomic: it stops at the first failure and earlier users stay
+     * unassigned; it is safe to retry the whole call.
      */
     async function unassignFromUsers({ maindomain, packageName, emails } = {}) {
         checkDomain(maindomain);
         checkPackageName(packageName);
         const list = Array.from(new Set(checkEmails(emails)));
         if (list.length === 0) return;
+        const fail = (e, what) => {
+            deps().logger.error(`unassignFromUsers ${packageName}: ${what}: ${e}`);
+            return new Error("could not unassign the app from the users");
+        };
+        const members = [];
+        const others = [];
         for (const email of list) {
             let org = null;
             try {
                 org = await deps().getUserDomain(email);
             } catch (e) {
-                deps().logger.error(`unassignFromUsers ${packageName}: user lookup failed: ${e}`);
-                throw new Error("could not unassign the app from the users");
+                throw fail(e, "user lookup failed");
             }
-            if (org !== maindomain) throw invalid("emails");
+            (org === maindomain ? members : others).push(email);
         }
-        await new Promise((resolve, reject) => {
-            deps().deleteAppFromProfilesInternal(list, [packageName], maindomain, (err) => {
-                if (err) {
-                    deps().logger.error(`unassignFromUsers ${packageName}: ${err}`);
-                    reject(new Error("could not unassign the app from the users"));
-                } else {
-                    resolve();
-                }
+        if (others.length) {
+            try {
+                await deps().deleteUserAppRows(others, packageName, maindomain);
+            } catch (e) {
+                throw fail(e, "row delete failed");
+            }
+        }
+        if (members.length) {
+            await new Promise((resolve, reject) => {
+                deps().deleteAppFromProfilesInternal(members, [packageName], maindomain, (err) => {
+                    if (err) reject(fail(err, "uninstall failed"));
+                    else resolve();
+                });
             });
-        });
+        }
     }
 
     /**
