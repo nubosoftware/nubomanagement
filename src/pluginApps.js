@@ -26,7 +26,11 @@ function defaultDeps() {
         getMobile: () => Common.getMobile(),
         addAppsToGroups: (...a) => require('./ControlPanel/installApps.js').addAppsToGroups(...a),
         deleteAppsFromGroupsInternal: (...a) => require('./ControlPanel/deleteApps.js').deleteAppsFromGroupsInternal(...a),
-        deleteAppFromProfilesInternal: (...a) => require('./ControlPanel/deleteAppFromProfiles.js').deleteAppFromProfilesInternal(...a),
+        // (emails, packageNames, domain, callback): the admin API's per-user uninstall, for private apps
+        deleteAppFromProfilesInternal: (emails, pkgs, domain, cb) => require('./ControlPanel/deleteAppFromProfiles.js')
+            .deleteAppFromProfilesInternal(emails, pkgs, domain, require('./ControlPanel/addAppsToProfiles.js').IS_PRIVATE_APP_TRUE, cb),
+        // org domain of a user, or null when there is no such user
+        getUserDomain: (email) => new Promise((resolve) => require('./user.js').getUserDomain(email, resolve)),
         deleteAppFromDB: (...a) => require('./ControlPanel/deleteApp.js').deleteAppFromDB(...a),
     };
 }
@@ -170,14 +174,27 @@ function createApps(injected) {
     /**
      * Unassign an app from users (user_apps, the per-user assignment the console's Profiles tab edits), through
      * the admin API's own per-user uninstall, so the user's devices follow. Users without the app are a no-op.
+     * Every email must be a user of `maindomain` (the helper's device step looks users up by email only), else the
+     * whole call is rejected before anything changes. Not atomic: the helper stops at the first failing user and
+     * earlier users stay unassigned; it is safe to retry the whole call.
      */
     async function unassignFromUsers({ maindomain, packageName, emails } = {}) {
         checkDomain(maindomain);
         checkPackageName(packageName);
-        const list = checkEmails(emails);
+        const list = Array.from(new Set(checkEmails(emails)));
         if (list.length === 0) return;
+        for (const email of list) {
+            let org = null;
+            try {
+                org = await deps().getUserDomain(email);
+            } catch (e) {
+                deps().logger.error(`unassignFromUsers ${packageName}: user lookup failed: ${e}`);
+                throw new Error("could not unassign the app from the users");
+            }
+            if (org !== maindomain) throw invalid("emails");
+        }
         await new Promise((resolve, reject) => {
-            deps().deleteAppFromProfilesInternal(list, [packageName], maindomain, 1, (err) => {
+            deps().deleteAppFromProfilesInternal(list, [packageName], maindomain, (err) => {
                 if (err) {
                     deps().logger.error(`unassignFromUsers ${packageName}: ${err}`);
                     reject(new Error("could not unassign the app from the users"));
