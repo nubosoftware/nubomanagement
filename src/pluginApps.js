@@ -14,6 +14,8 @@
 
 const PACKAGE_RE = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/;
 const MAX_NAME = 255;
+// same email rule as ControlPanel/addProfile.js (EMAIL_SIZE there is also 255)
+const EMAIL_RE = /^(([^<>()[\]\\.,;:\s@\"]+(\.[^<>()[\]\\.,;:\s@\"]+)*)|(\".+\"))@((\[[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\])|(([a-zA-Z\-0-9]+\.)+[a-zA-Z]{2,}))$/;
 // same rule as the mobile module's buildWebApp: the org name ends up in file paths and build arguments
 const DOMAIN_RE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,253}$/;
 
@@ -24,6 +26,7 @@ function defaultDeps() {
         getMobile: () => Common.getMobile(),
         addAppsToGroups: (...a) => require('./ControlPanel/installApps.js').addAppsToGroups(...a),
         deleteAppsFromGroupsInternal: (...a) => require('./ControlPanel/deleteApps.js').deleteAppsFromGroupsInternal(...a),
+        deleteAppFromProfilesInternal: (...a) => require('./ControlPanel/deleteAppFromProfiles.js').deleteAppFromProfilesInternal(...a),
         deleteAppFromDB: (...a) => require('./ControlPanel/deleteApp.js').deleteAppFromDB(...a),
     };
 }
@@ -45,6 +48,15 @@ function checkDomain(value) {
 function checkPackageName(value) {
     if (typeof value !== 'string' || value.length > MAX_NAME || !PACKAGE_RE.test(value)) throw invalid("packageName");
     return value;
+}
+
+/** emails: array of valid email addresses (may be empty). */
+function checkEmails(emails) {
+    if (!Array.isArray(emails)) throw invalid("emails");
+    for (const e of emails) {
+        if (typeof e !== 'string' || e.length > MAX_NAME || !EMAIL_RE.test(e)) throw invalid("emails");
+    }
+    return emails.slice();
 }
 
 /** groups: non-empty array of names; adDomain: one string for all groups (default "") or an array, one per group. */
@@ -156,6 +168,27 @@ function createApps(injected) {
     }
 
     /**
+     * Unassign an app from users (user_apps, the per-user assignment the console's Profiles tab edits), through
+     * the admin API's own per-user uninstall, so the user's devices follow. Users without the app are a no-op.
+     */
+    async function unassignFromUsers({ maindomain, packageName, emails } = {}) {
+        checkDomain(maindomain);
+        checkPackageName(packageName);
+        const list = checkEmails(emails);
+        if (list.length === 0) return;
+        await new Promise((resolve, reject) => {
+            deps().deleteAppFromProfilesInternal(list, [packageName], maindomain, 1, (err) => {
+                if (err) {
+                    deps().logger.error(`unassignFromUsers ${packageName}: ${err}`);
+                    reject(new Error("could not unassign the app from the users"));
+                } else {
+                    resolve();
+                }
+            });
+        });
+    }
+
+    /**
      * Remove an app from the org catalog and rebuild the org image. Unassigns it from `groups` first, because
      * the delete refuses an app that is still assigned. Resolves once the app is deleted.
      */
@@ -180,7 +213,7 @@ function createApps(injected) {
         });
     }
 
-    return { registerWebApp, webAppJob, assignToGroups, unassignFromGroups, removeApp };
+    return { registerWebApp, webAppJob, assignToGroups, unassignFromGroups, unassignFromUsers, removeApp };
 }
 
 module.exports = createApps();
