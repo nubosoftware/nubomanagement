@@ -14,6 +14,9 @@
 
 const PACKAGE_RE = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/;
 const MAX_NAME = 255;
+// same email rule as ControlPanel/addProfile.js (EMAIL_SIZE there is also 255)
+/** C0 controls and DEL: never part of an email Nubo stores. */
+const CONTROL_RE = /[\u0000-\u001f\u007f]/;
 // same rule as the mobile module's buildWebApp: the org name ends up in file paths and build arguments
 const DOMAIN_RE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,253}$/;
 
@@ -24,6 +27,13 @@ function defaultDeps() {
         getMobile: () => Common.getMobile(),
         addAppsToGroups: (...a) => require('./ControlPanel/installApps.js').addAppsToGroups(...a),
         deleteAppsFromGroupsInternal: (...a) => require('./ControlPanel/deleteApps.js').deleteAppsFromGroupsInternal(...a),
+        // (emails, packageNames, domain, callback): the admin API's per-user uninstall, for private apps
+        deleteAppFromProfilesInternal: (emails, pkgs, domain, cb) => require('./ControlPanel/deleteAppFromProfiles.js')
+            .deleteAppFromProfilesInternal(emails, pkgs, domain, require('./ControlPanel/addAppsToProfiles.js').IS_PRIVATE_APP_TRUE, cb),
+        // DB-only: user_apps rows of these emails for this package in this org
+        deleteUserAppRows: (emails, pkg, domain) => Common.db.UserApps.destroy({ where: { email: emails, packagename: pkg, maindomain: domain } }),
+        // org domain of a user, or null when there is no such user
+        getUserDomain: (email) => new Promise((resolve) => require('./user.js').getUserDomain(email, resolve)),
         deleteAppFromDB: (...a) => require('./ControlPanel/deleteApp.js').deleteAppFromDB(...a),
     };
 }
@@ -45,6 +55,19 @@ function checkDomain(value) {
 function checkPackageName(value) {
     if (typeof value !== 'string' || value.length > MAX_NAME || !PACKAGE_RE.test(value)) throw invalid("packageName");
     return value;
+}
+
+/**
+ * emails: array (may be empty) of 1-255 character strings without control characters. Not an address syntax check: the
+ * values are user_apps emails (synced, IDN, no TLD, ...) used only as bound DB parameters and helper inputs, and one odd
+ * value must never block the whole call.
+ */
+function checkEmails(emails) {
+    if (!Array.isArray(emails)) throw invalid("emails");
+    for (const e of emails) {
+        if (typeof e !== 'string' || e.length === 0 || e.length > MAX_NAME || CONTROL_RE.test(e)) throw invalid("emails");
+    }
+    return emails.slice();
 }
 
 /** groups: non-empty array of names; adDomain: one string for all groups (default "") or an array, one per group. */
@@ -156,6 +179,53 @@ function createApps(injected) {
     }
 
     /**
+     * Unassign an app from users (user_apps, the per-user assignment the console's Profiles tab edits). Two paths,
+     * by who the email is:
+     * - a user of `maindomain`: the admin API's own per-user uninstall, so the user's devices follow;
+     * - anyone else (no users row, or a user of another org): only their user_apps rows for this package and this
+     *   org are deleted (stale rows must not block removing the app). No device step: the helper looks activations
+     *   up by email only, so another org's devices are never touched.
+     * Users without the app are a no-op. Not atomic: it stops at the first failure and earlier users stay
+     * unassigned; it is safe to retry the whole call.
+     */
+    async function unassignFromUsers({ maindomain, packageName, emails } = {}) {
+        checkDomain(maindomain);
+        checkPackageName(packageName);
+        const list = Array.from(new Set(checkEmails(emails)));
+        if (list.length === 0) return;
+        const fail = (e, what) => {
+            deps().logger.error(`unassignFromUsers ${packageName}: ${what}: ${e}`);
+            return new Error("could not unassign the app from the users");
+        };
+        const members = [];
+        const others = [];
+        for (const email of list) {
+            let org = null;
+            try {
+                org = await deps().getUserDomain(email);
+            } catch (e) {
+                throw fail(e, "user lookup failed");
+            }
+            (org === maindomain ? members : others).push(email);
+        }
+        if (others.length) {
+            try {
+                await deps().deleteUserAppRows(others, packageName, maindomain);
+            } catch (e) {
+                throw fail(e, "row delete failed");
+            }
+        }
+        if (members.length) {
+            await new Promise((resolve, reject) => {
+                deps().deleteAppFromProfilesInternal(members, [packageName], maindomain, (err) => {
+                    if (err) reject(fail(err, "uninstall failed"));
+                    else resolve();
+                });
+            });
+        }
+    }
+
+    /**
      * Remove an app from the org catalog and rebuild the org image. Unassigns it from `groups` first, because
      * the delete refuses an app that is still assigned. Resolves once the app is deleted.
      */
@@ -180,7 +250,7 @@ function createApps(injected) {
         });
     }
 
-    return { registerWebApp, webAppJob, assignToGroups, unassignFromGroups, removeApp };
+    return { registerWebApp, webAppJob, assignToGroups, unassignFromGroups, unassignFromUsers, removeApp };
 }
 
 module.exports = createApps();
