@@ -14,6 +14,7 @@ const util = require('util');
 
 const { APIException, RedirectException } = require('./exceptions');
 const commonUtils = require('./commonUtils.js');
+const { isPortalDeviceId } = require('./portalDevice.js');
 
 /**
  * Activate new device
@@ -714,17 +715,14 @@ async function checkRedirection(email) {
 }
 
 
-/** device ids of the web portal's browsers (SysAid 13793) */
-const PORTAL_DEVICE_PREFIX = 'portal-';
-
 /**
  * Whether the approval email/push of this device uses the desktop (browser) texts: on a desktop server (as before),
- * and for a web portal browser (device id "portal-...") on any server
+ * and for a web portal browser (device id "portal-" + lowercase UUID, SysAid 13793) on any server
  * @param {string} deviceid
  * @returns {boolean}
  */
 function useDesktopTexts(deviceid) {
-    if (typeof deviceid === 'string' && deviceid.startsWith(PORTAL_DEVICE_PREFIX)) {
+    if (isPortalDeviceId(deviceid)) {
         return true;
     }
     return !!Common.isDesktop();
@@ -733,6 +731,5 @@ function useDesktopTexts(deviceid) {
 module.exports = {
     func: activate,
     checkRedirection,
-    useDesktopTexts,
-    PORTAL_DEVICE_PREFIX
+    useDesktopTexts
 }
