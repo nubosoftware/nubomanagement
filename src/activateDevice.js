@@ -366,7 +366,9 @@ async function activate(req, res) {
         var emailSubject = '';
         var toName = '';
         let templateSettings;
-        if (Common.isDesktop()) {
+        // a portal browser (SysAid 13793) gets the desktop (browser) texts on any server
+        const desktopTexts = useDesktopTexts(deviceid);
+        if (desktopTexts) {
             const Bowser = require("bowser");
             const browser = Bowser.getParser(req.headers['user-agent']).getBrowser();
             templateSettings = {
@@ -386,7 +388,7 @@ async function activate(req, res) {
             }
             toName = first + " " + last;
 
-            if (Common.isDesktop()) {
+            if (desktopTexts) {
                 emailSubject = locale.getValue("desktopSignupEmailSubject", Common.defaultLocale)
             } else {
                 emailSubject = locale.getValue("createPlayerEmailSubject", Common.defaultLocale);//'Create a Player';
@@ -400,7 +402,7 @@ async function activate(req, res) {
                 toEmail = notifieradmin;
             }
             toName = notifieradmin;
-            if (Common.isDesktop()) {
+            if (desktopTexts) {
                 emailSubject =  _.template(locale.getValue("desktopSignupEmailSubject", Common.defaultLocale))(templateSettings);
             } else {
                 emailSubject = util.format(locale.getValue("createPlayerEmailSubjectToAdmin", Common.defaultLocale), first, last);
@@ -415,7 +417,7 @@ async function activate(req, res) {
             }
             toName = '';
 
-            if (Common.isDesktop()) {
+            if (desktopTexts) {
                 emailSubject =  _.template(locale.getValue("desktopSignupEmailSubject", Common.defaultLocale))(templateSettings);
             } else {
                 emailSubject = util.format(locale.getValue("createPlayerEmailSubjectToAdmin", Common.defaultLocale), first, last);
@@ -463,7 +465,7 @@ async function activate(req, res) {
         if (notifyAdminsByNotification == true) { // notify nubo admins by push notifications
             let pushTitle;
             let pushText;
-            if (Common.isDesktop()) {
+            if (desktopTexts) {
                 pushTitle = locale.getValue("desktopSignupReqNotifTitle");  //"Nubo Player Activation Request";
                 pushText =  _.template(locale.getValue("desktopSignupReqNotifText", Common.defaultLocale))(templateSettings);
             } else {
@@ -489,7 +491,7 @@ async function activate(req, res) {
                 subject: emailSubject,
             };
 
-            if (Common.isDesktop()) {
+            if (desktopTexts) {
                 templateSettings.link = activationLinkURL;
                 mailOptions.text = _.template(locale.getValue("desktopSignupEmailBody", Common.defaultLocale))(templateSettings);
                 mailOptions.html = _.template(locale.getValue("desktopSignupEmailBodyHTML", Common.defaultLocale))(templateSettings);
@@ -712,7 +714,25 @@ async function checkRedirection(email) {
 }
 
 
+/** device ids of the web portal's browsers (SysAid 13793) */
+const PORTAL_DEVICE_PREFIX = 'portal-';
+
+/**
+ * Whether the approval email/push of this device uses the desktop (browser) texts: on a desktop server (as before),
+ * and for a web portal browser (device id "portal-...") on any server
+ * @param {string} deviceid
+ * @returns {boolean}
+ */
+function useDesktopTexts(deviceid) {
+    if (typeof deviceid === 'string' && deviceid.startsWith(PORTAL_DEVICE_PREFIX)) {
+        return true;
+    }
+    return !!Common.isDesktop();
+}
+
 module.exports = {
     func: activate,
-    checkRedirection
+    checkRedirection,
+    useDesktopTexts,
+    PORTAL_DEVICE_PREFIX
 }

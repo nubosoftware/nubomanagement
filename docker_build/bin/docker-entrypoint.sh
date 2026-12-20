@@ -16,8 +16,13 @@ if [ "$1" == "supervisord" ]; then
   # src/plugins/ is kept: management manages the plugin copies there (it purges unbuilt and old ones itself).
   mkdir -p /opt/nubomanagement/static-src/nubo-admin
   rsync -a --delete --exclude '/src/plugins/' /opt/nubomanagement/static-image/nubo-admin/ /opt/nubomanagement/static-src/nubo-admin/ >> ${LOGFILE} 2>&1
+  # the web portal (no plugins) is made exact too, so files of an older portal never reach its build
+  if [ -d /opt/nubomanagement/static-image/nubo-portal ]; then
+    mkdir -p /opt/nubomanagement/static-src/nubo-portal
+    rsync -a --delete /opt/nubomanagement/static-image/nubo-portal/ /opt/nubomanagement/static-src/nubo-portal/ >> ${LOGFILE} 2>&1
+  fi
   # the other static folders (desktop client) as before
-  rsync -a --exclude '/nubo-admin/' /opt/nubomanagement/static-image/ /opt/nubomanagement/static-src/ >> ${LOGFILE} 2>&1
+  rsync -a --exclude '/nubo-admin/' --exclude '/nubo-portal/' /opt/nubomanagement/static-image/ /opt/nubomanagement/static-src/ >> ${LOGFILE} 2>&1
 
   echo "Running upgrade script" >> ${LOGFILE} 2>&1
   sudo node dist/upgrade.js >> ${LOGFILE} 2>&1

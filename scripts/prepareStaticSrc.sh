@@ -21,4 +21,9 @@ cd ./nubo-desktop-client
 npm ci --ignore-scripts && npm rebuild vue-demi
 cd ..
 
-
+# prepare the web portal (SysAid 13793; served at /html/portal/). It commits package-lock.json: npm ci installs exactly
+# that. NUBO_PORTAL_REF: the nubo-portal branch or tag to build (Dockerfile-mobile ARG; default main)
+git clone --depth 1 --branch "${NUBO_PORTAL_REF:-main}" https://github.com/nubosoftware/nubo-portal.git || exit 1
+cd ./nubo-portal || exit 1
+npm ci --ignore-scripts || exit 1
+cd ..

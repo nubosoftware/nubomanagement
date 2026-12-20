@@ -70,9 +70,11 @@ RUN apt install -y build-essential git
 # prepare the mobile/enterprise packages link
 RUN ./scripts/attachEnterpriseMobileModule.sh
 
-# prepare the static-src folder (NUBO_ADMIN_REF: nubo-admin branch or tag to clone; a new value rebuilds from here)
+# prepare the static-src folder (NUBO_ADMIN_REF / NUBO_PORTAL_REF: nubo-admin / nubo-portal branch or tag to clone;
+# a new value rebuilds from here)
 ARG NUBO_ADMIN_REF=main
-RUN NUBO_ADMIN_REF="${NUBO_ADMIN_REF}" ./scripts/prepareStaticSrc.sh
+ARG NUBO_PORTAL_REF=main
+RUN NUBO_ADMIN_REF="${NUBO_ADMIN_REF}" NUBO_PORTAL_REF="${NUBO_PORTAL_REF}" ./scripts/prepareStaticSrc.sh
 
 # remove build-essntial
 RUN apt-get --purge autoremove -y build-essential git

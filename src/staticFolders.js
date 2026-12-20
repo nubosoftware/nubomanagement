@@ -38,15 +38,42 @@ const StaticOwner = require('./staticOwner.js');
         {
             src: 'nubo-desktop-client',
             dist: 'desktop'
+        },
+        {
+            // the web portal (SysAid 13793), a nested repo: an install without static-src/nubo-portal skips it
+            src: 'nubo-portal',
+            dist: 'portal',
+            optional: true
         }
     ];
 
     /**
      * Folders to build and serve. A stale "adminNext" in Settings.json is ignored (SysAid 13821 M6: one admin).
+     * An optional folder whose static-src/<src> is missing is left out (logged once).
      */
     static folderList() {
-        return [...Static.defaultFolders];
+        const srcRoot = Static.srcRootFolder || path.join(Common.rootDir || '', 'static-src');
+        return Static.defaultFolders.filter((def) => {
+            if (!def.optional || fss.existsSync(path.join(srcRoot, def.src))) {
+                return true;
+            }
+            if (!Static.skippedLogged.has(def.src)) {
+                Static.skippedLogged.add(def.src);
+                logger.info(`[Static] static-src/${def.src} is missing: /html/${def.dist}/ is not built`);
+            }
+            return false;
+        }).map((def) => ({ ...def }));
     }
+
+    /** optional folders already logged as missing (folderList) */
+    static skippedLogged = new Set();
+
+    /**
+     * Content-Security-Policy header of the portal's HTML pages: the same string as the meta CSP in
+     * static-src/nubo-portal/index.html (browsers ignore frame-ancestors in a meta tag, so it is sent as a header)
+     */
+    static PORTAL = 'portal';
+    static PORTAL_CSP = "default-src 'self'; img-src 'self' blob:; connect-src 'self' https://login.microsoftonline.com; frame-src https://login.microsoftonline.com; frame-ancestors 'none'; object-src 'none'; base-uri 'none'";
 
     static moduleLoaded = false;
     static folders = {};
@@ -1217,7 +1244,7 @@ const StaticOwner = require('./staticOwner.js');
         if (page) {
             // the admin's index.html (and other pages) name the hashed assets of the current build: always revalidate,
             // so a browser never runs an old build after an upgrade (hashed assets keep cache: 3600)
-            Static.webServer.serveFile(page, 200, { 'cache-control': 'no-cache' }, req, res).on('error', (err) => {
+            Static.webServer.serveFile(page, 200, Static.pageHeaders(page), req, res).on('error', (err) => {
                 logger.error("[Static] Error serving static url " + req.url + " - " + (err && err.message));
                 if (!res.headersSent) {
                     res.writeHead(404, {
@@ -1243,8 +1270,8 @@ const StaticOwner = require('./staticOwner.js');
     }
 
     /**
-     * The file to serve with Cache-Control: no-cache for this URL: an HTML page of the admin (/html/admin/ is its
-     * index.html), else null
+     * The file to serve with Cache-Control: no-cache for this URL: an HTML page of the admin or the web portal
+     * (/html/admin/ and /html/portal/ are their index.html), else null
      * @param {string} reqUrl
      * @returns {string|null} path below the static folder
      */
@@ -1255,8 +1282,8 @@ const StaticOwner = require('./staticOwner.js');
         } catch (err) {
             return null;
         }
-        const prefix = `/html/${Static.ADMIN}/`;
-        if (!pathname.startsWith(prefix) || pathname.includes('\0')) {
+        const prefix = [Static.ADMIN, Static.PORTAL].map((dist) => `/html/${dist}/`).find((p) => pathname.startsWith(p));
+        if (!prefix || pathname.includes('\0')) {
             return null;
         }
         const rel = pathname.substring(prefix.length);
@@ -1269,6 +1296,20 @@ const StaticOwner = require('./staticOwner.js');
         return pathname;
     }
 }
+
+/**
+ * Headers of a page noCachePage chose: no-cache; the portal's pages also carry its CSP and nosniff
+ * @param {string} page - path below the static folder (from noCachePage)
+ * @returns {object}
+ */
+Static.pageHeaders = function(page) {
+    const headers = { 'cache-control': 'no-cache' };
+    if (page.startsWith(`/html/${Static.PORTAL}/`)) {
+        headers['content-security-policy'] = Static.PORTAL_CSP;
+        headers['x-content-type-options'] = 'nosniff';
+    }
+    return headers;
+};
 
 /** tests: this module's logger */
 Static.__logger = logger;
