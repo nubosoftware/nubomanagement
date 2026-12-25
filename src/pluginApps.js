@@ -8,8 +8,8 @@
  *
  * Known behaviour of the helpers (SysAid 13793, S4):
  * - deleteAppsFromGroupsInternal needs an adDomain array, one entry per group;
- * - deleteAppFromDB refuses (status 2) while the app is still assigned, but still rebuilds the org image,
- *   so removeApp unassigns from the given groups first.
+ * - deleteAppFromDB refuses (status 2) while the app is still assigned, but still rebuilds the org image
+ *   (except for web apps), so removeApp unassigns from the given groups first.
  */
 
 const PACKAGE_RE = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/;
@@ -103,10 +103,13 @@ function createApps(injected) {
     /**
      * Build a web app in an org (the URL-launcher pipeline: APK build, then the org image rebuild).
      * @param {{maindomain: string, adminEmail: string, appURL: string, appName: string, ssoURL?: string,
-     *          iconPngBase64?: string, orientation?: string, gradleImage?: string, buildFlavor?: string}} opts
+     *          iconPngBase64?: string, orientation?: string, gradleImage?: string, buildFlavor?: string,
+     *          fromWebOnly?: boolean}} opts
      *        gradleImage = the URL-launcher image and buildFlavor = the gradle product flavor
      *        (/^[A-Z][A-Za-z0-9]{0,31}$/, built as assemble<Flavor>Release) for this build only; each defaults to
      *        the URLLauncher setting. The mobile module validates both.
+     *        fromWebOnly = the app is registered with registerWebOnlyApp and now gets the APK too: its assigned
+     *        users' devices get it, and a failed build leaves the app web-only.
      * @returns {Promise<{packageName: string, jobId: string}>} once the build is accepted, not finished
      */
     async function registerWebApp(opts) {
@@ -120,6 +123,7 @@ function createApps(injected) {
             ssoURL: o.ssoURL, iconPngBase64: o.iconPngBase64, orientation: o.orientation, gradleImage: o.gradleImage,
             buildFlavor: o.buildFlavor,
         };
+        if (o.fromWebOnly !== undefined) picked.fromWebOnly = o.fromWebOnly;
         try {
             const r = await mobile.buildWebApp(picked);
             return { packageName: r.packageName, jobId: r.jobId };
@@ -127,6 +131,28 @@ function createApps(injected) {
             if (e instanceof Error) throw e; // the mobile module's errors are safe messages
             deps().logger.error(`registerWebApp: ${e}`);
             throw new Error("web app build failed");
+        }
+    }
+
+    /**
+     * Register a web app that runs only in the web portal: assigned like any app, with no APK and no org image. An
+     * app that has an APK loses it (devices and org image).
+     * @param {{maindomain: string, adminEmail: string, appURL: string, appName: string}} opts
+     * @returns {Promise<{packageName: string}>} rejects with "build in progress" while an APK build of the app runs
+     */
+    async function registerWebOnlyApp(opts) {
+        const mobile = getMobile();
+        if (!mobile || typeof mobile.registerWebOnlyApp !== 'function') throw new Error("web-only apps are not available");
+        if (!opts || typeof opts !== 'object') throw invalid("options");
+        const { maindomain, adminEmail, appURL, appName } = opts;
+        checkDomain(maindomain);
+        try {
+            const r = await mobile.registerWebOnlyApp({ maindomain, adminEmail, appURL, appName });
+            return { packageName: r.packageName };
+        } catch (e) {
+            if (e instanceof Error) throw e; // the mobile module's errors are safe messages
+            deps().logger.error(`registerWebOnlyApp: ${e}`);
+            throw new Error("web app registration failed");
         }
     }
 
@@ -226,7 +252,7 @@ function createApps(injected) {
     }
 
     /**
-     * Remove an app from the org catalog and rebuild the org image. Unassigns it from `groups` first, because
+     * Remove an app from the org catalog and rebuild the org image (except for web apps). Unassigns it from `groups` first, because
      * the delete refuses an app that is still assigned. Resolves once the app is deleted.
      */
     async function removeApp({ maindomain, packageName, groups, adDomain } = {}) {
@@ -250,7 +276,7 @@ function createApps(injected) {
         });
     }
 
-    return { registerWebApp, webAppJob, assignToGroups, unassignFromGroups, unassignFromUsers, removeApp };
+    return { registerWebApp, registerWebOnlyApp, webAppJob, assignToGroups, unassignFromGroups, unassignFromUsers, removeApp };
 }
 
 module.exports = createApps();
