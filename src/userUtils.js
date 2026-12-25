@@ -17,6 +17,7 @@ var commonUtils = require('./commonUtils.js');
 const { Op } = require('sequelize');
 const { syncBuiltinESMExports } = require('module');
 const { addAppsToProfilesInternal } = require('./ControlPanel/addAppsToProfiles.js');
+const { APP_TYPE_WEB, installablePackages, needsDeviceStep } = require('./appTypes.js');
 const fsp = fs.promises;
 
 function changeModeOwner(file, opts, callback) {
@@ -1665,6 +1666,7 @@ function createUserFolders(email, deviceid, deviceType, overwrite, time, hrTime,
     );
 }
 
+// The user's apps that can be installed on a device (web apps run only in the web portal)
 function getAppListForUser(email, maindomain,callback){
 
         // Iterate over all user apps
@@ -1697,7 +1699,22 @@ function getAppListForUser(email, maindomain,callback){
                     res.push(packageName);
                 }
             });
-            callback(null,res);
+            Common.db.Apps.findAll({
+                attributes: ['packagename', 'apptype'],
+                where: {
+                    packagename: res,
+                    maindomain: maindomain,
+                    apptype: APP_TYPE_WEB
+                },
+            }).complete(function(err, webApps) {
+                if (!!err) {
+                    msg = "Internal error: ";
+                    logger.info(msg,err);
+                    callback(msg);
+                    return;
+                }
+                callback(null,installablePackages(res, webApps));
+            });
 
         });
 
@@ -1739,7 +1756,7 @@ function enableNewDeviceApps(email, deviceId, time, hrTime, callback) {
                 // Insert app to device_apps
                  // Iterate over all user apps
                 Common.db.Apps.findOne({
-                    attributes: ['filename'],
+                    attributes: ['filename', 'apptype'],
                     where: {
                         packagename: packageName,
                         maindomain: maindomain,
@@ -1747,6 +1764,10 @@ function enableNewDeviceApps(email, deviceId, time, hrTime, callback) {
                 }).then(app => {
                     if (!app) {
                         logger.info("No app found for package name " + packageName);
+                        callback(null);
+                        return;
+                    }
+                    if (!needsDeviceStep(app.apptype)) {
                         callback(null);
                         return;
                     }
@@ -2866,6 +2887,7 @@ module.exports = {
     updateDeviceTelephonySettings: updateDeviceTelephonySettings,
     updateDeviceTelephonySettingsImp,
     getAppListForUser,
+    enableNewDeviceApps,
     wipeUserDevice,
     AddSettingToNewDevice,
     postNewOrgProcedure,

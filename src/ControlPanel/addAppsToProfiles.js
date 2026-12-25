@@ -12,6 +12,7 @@ var async = require('async');
 var User = require('../user.js');
 var eventLog = require('../eventLog.js');
 const commonUtils = require('../commonUtils.js');
+const { groupByType, needsDeviceStep } = require('../appTypes.js');
 var _ = require('underscore');
 const { Op, QueryTypes } = require('sequelize');
 
@@ -589,7 +590,7 @@ function addRemoveAppsForRunningUser(time, hrTime, email, packageNames, domain, 
     },
     // Get all user devices
     function(callback) {
-        if (isAppStoreOnly == 1 || isAppStoreOnly == '1') {
+        if (isAppStoreOnly == 1 || isAppStoreOnly == '1' || !needsDeviceStep(appType)) {
             callback();
             return;
         }
@@ -600,7 +601,7 @@ function addRemoveAppsForRunningUser(time, hrTime, email, packageNames, domain, 
         });
     },
     function(callback) {
-        if (isAppStoreOnly == 1 || isAppStoreOnly == '1') {
+        if (isAppStoreOnly == 1 || isAppStoreOnly == '1' || !needsDeviceStep(appType)) {
             callback();
             return;
         }
@@ -687,6 +688,11 @@ var checkUsersInTable = function(emails, callback) {
     }
 };
 
+/**
+ * Checks that the packages are in the apps table.
+ * callback(null, groups): the packages by app type, [{appType, packageNames}], in the order of packageNames.
+ * callback(err, missedPackageNames, resPackageNames): some packages are missing.
+ */
 function checkAppsInTable(packageNames, domain, callback) {
     //logger.info('checkUsersInTable: packageNames= ' + packageNames);
     if(packageNames) {
@@ -703,18 +709,13 @@ function checkAppsInTable(packageNames, domain, callback) {
                 callback(err);
                 return;
             }
-            let foundAppType = null;
-            for (const item of results) {
-                if (!foundAppType) {
-                    foundAppType = item.apptype;
-                } else if (foundAppType != item.apptype) {
-                    callback(new Error("All app types need to be in the same type"));
-                    return;
-                }
-            }
-
             if (results.length === packageNames.length) {
-                callback(null,foundAppType);
+                // the DB returns the rows in its own order and matches names case-insensitively
+                const appTypes = new Map(results.map(item => [item.packagename.toLowerCase(), item.apptype]));
+                callback(null, groupByType(packageNames.map(packagename => ({
+                    packagename,
+                    apptype: appTypes.get(packagename.toLowerCase())
+                }))));
             } else {
                 var resPackageNames = _.map(results, function(item) {return item.packagename;});
                 missedPackageNames = _.difference(packageNames, resPackageNames);
@@ -722,7 +723,7 @@ function checkAppsInTable(packageNames, domain, callback) {
             }
         });
     } else {
-        callback(null);
+        callback(null, []);
     }
 }
 
@@ -811,7 +812,7 @@ function addAppsToProfilesInternal(domain, emails, packageNames, isPrivateApp, i
         //logger.info("addAppsToProfilesInternal: checkUsersInTable");
         // Verify that the apps are in the apps table (currently there is NO
         // removal from this table)
-        checkAppsInTable(packageNames, domain, function(err,appType) {
+        checkAppsInTable(packageNames, domain, function(err,groups) {
             if (err) {
                 logger.info(`checkAppsInTable error: ${err}`);
                 callback();
@@ -821,7 +822,9 @@ function addAppsToProfilesInternal(domain, emails, packageNames, isPrivateApp, i
             var time = new Date().getTime();
             var hrTime = process.hrtime()[1];
             // Install APKs for users
-            installAppsForRunningUsers(time, hrTime, emails, packageNames, domain, isPrivateApp, isAppStoreOnly, appType, callback);
+            async.eachSeries(groups, function(group, cb) {
+                installAppsForRunningUsers(time, hrTime, emails, group.packageNames, domain, isPrivateApp, isAppStoreOnly, group.appType, cb);
+            }, callback);
         });
     });
 }
