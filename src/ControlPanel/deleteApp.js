@@ -7,6 +7,7 @@
 var Common = require('../common.js');
 var logger = Common.getLogger(__filename);
 var async = require('async');
+const { needsImageRebuild } = require('../appTypes.js');
 
 
 // first call goes to here
@@ -45,6 +46,7 @@ function deleteApp(req, res, domain) {
 function deleteAppFromDB(packagename, domain,rebuildImage, cb) {
     var status;
     var msg;
+    let appType;
 
     // this call (async) is to perform this in a synchronic way
     async.series([
@@ -120,12 +122,30 @@ function deleteAppFromDB(packagename, domain,rebuildImage, cb) {
     }, function(callback) {
 
         if (status != 1) {
-            callback(msg);
+            if (!rebuildImage) {
+                callback(msg);
+                return;
+            }
+            // still assigned: the app stays, but the image step below runs and needs its type
+            Common.db.Apps.findAll({
+                attributes : [ 'apptype' ],
+                where : {
+                    packagename : packagename,
+                    maindomain : domain
+                },
+            }).complete(function(err, results) {
+                if (err) {
+                    logger.error(`deleteAppFromDB. Cannot read the type of ${packagename}: ${err}`);
+                } else if (results.length > 0) {
+                    appType = results[0].apptype;
+                }
+                callback(msg);
+            });
             return;
         }
 
         Common.db.Apps.findAll({
-            attributes : [ 'packagename' ],
+            attributes : [ 'packagename', 'apptype' ],
             where : {
                 packagename : packagename,
                 maindomain : domain
@@ -147,6 +167,7 @@ function deleteAppFromDB(packagename, domain,rebuildImage, cb) {
                 return;
 
             } else {
+                appType = results[0].apptype;
                 Common.db.Apps.destroy({
                     where : {
                         packagename : packagename,
@@ -167,8 +188,8 @@ function deleteAppFromDB(packagename, domain,rebuildImage, cb) {
         });
     }, function(callback) {
         // delete the app from image.
-        // avialble only in mobile and docker
-        if (Common.isMobile() && rebuildImage) {
+        // avialble only in mobile and docker. A web app is not in the image
+        if (Common.isMobile() && rebuildImage && needsImageRebuild(appType)) {
             Common.getMobile().appMgmt.deleteAppFromDomain(domain,packagename).then(() => {
                 callback(null);
             }).catch(err => {

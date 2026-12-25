@@ -96,25 +96,27 @@ function deleteAppFromProfilesInternal(emails, packageNames, domain, isPrivateAp
         return;
     }
 
-    AddAppsToProfiles.checkAppsInTable(packageNames, domain, function (err, appType) {
+    AddAppsToProfiles.checkAppsInTable(packageNames, domain, function (err, groups) {
 
         if (err) {
             callback(err);
             return;
         }
-        async.eachSeries(emails, function (email, cb) {
+        async.eachSeries(groups, function (group, groupCb) {
+            async.eachSeries(emails, function (email, cb) {
 
-            logger.info('addRemoveAppsForRunningUser: email= ' + email);
-            AddAppsToProfiles.addRemoveAppsForRunningUser(time, hrTime, email, packageNames, domain, isPrivateApp, false, 0, appType, function (err) {
+                logger.info('addRemoveAppsForRunningUser: email= ' + email);
+                AddAppsToProfiles.addRemoveAppsForRunningUser(time, hrTime, email, group.packageNames, domain, isPrivateApp, false, 0, group.appType, function (err) {
 
-                if (err) {
-                    cb('Error on delete app from profile ' + err);
+                    if (err) {
+                        cb('Error on delete app from profile ' + err);
+                        return;
+                    }
+                    cb(null);
                     return;
-                }
-                cb(null);
-                return;
 
-            });
+                });
+            }, groupCb);
         }, function (err) {
             callback(err);
         });
