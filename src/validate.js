@@ -12,6 +12,7 @@ var eventLog = require('./eventLog.js');
 var EV_CONST = eventLog.EV_CONST;
 var jwt = require('jsonwebtoken');
 const totpLock = require('./totpLock.js');
+const { exemptFromMinPlayerVersion, isPortalDeviceId } = require('./portalDevice.js');
 
 Validate = {
     func: validate,
@@ -220,7 +221,8 @@ function checkIfNeedRedirection(playerVersion, activationKey, clientIP, deviceId
                 }
 
                 var minVer = parseVersion(Common.minPlayerVersion);
-                if (!deviceId.includes("web") &&
+                // the web client and the web portal (served by this server, SysAid 13793) are exempt
+                if (!exemptFromMinPlayerVersion(deviceId) &&
                     (playerVer.major < minVer.major ||
                     (playerVer.major == minVer.major && playerVer.minor < minVer.minor) ||
                     (playerVer.major == minVer.major && playerVer.minor == minVer.minor && playerVer.val1 < minVer.val1) ||
@@ -274,7 +276,8 @@ function checkIfNeedRedirection(playerVersion, activationKey, clientIP, deviceId
         // check player version again when device type is known
         function(callback) {
             let deviceTypeVersion = Common["minPlayerVersion"+activationData.devicetype];
-            if (!deviceTypeVersion) {
+            // the web portal (devicetype Desktop) is served by this server: its fixed version is always current
+            if (!deviceTypeVersion || isPortalDeviceId(deviceId)) {
                 callback(null);
                 return;
             }

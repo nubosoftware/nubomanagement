@@ -66,20 +66,50 @@ async function withModuleState(fn) {
     }
 }
 
-test("folderList: one admin entry (exclude next/) and desktop; a stale adminNext setting is ignored", () => {
+test("folderList: one admin entry (exclude next/), desktop and portal; a stale adminNext setting is ignored", () => {
     const saved = Common.adminNext;
+    const savedRoot = Static.srcRootFolder;
     Common.adminNext = true;
+    Static.srcRootFolder = tmpTree({ "nubo-admin/a": "a", "nubo-desktop-client/a": "a", "nubo-portal/a": "a" });
     try {
         const list = Static.folderList();
         assert.deepEqual(list, [
             { src: "nubo-admin", dist: "admin", exclude: ["next"] },
             { src: "nubo-desktop-client", dist: "desktop" },
+            { src: "nubo-portal", dist: "portal", optional: true },
         ]);
         assert.equal(Static.adminNextFolder, undefined);
         assert.equal(Static.adminNextTurnedOnAtRuntime, undefined);
         assert.equal(Static.ADMIN_NEXT, undefined);
     } finally {
         Common.adminNext = saved;
+        Static.srcRootFolder = savedRoot;
+    }
+});
+
+test("folderList: the portal is skipped (logged once, no error) when static-src/nubo-portal is missing", () => {
+    const savedRoot = Static.srcRootFolder;
+    const savedLogged = Static.skippedLogged;
+    const savedInfo = Static.__logger.info;
+    const infos = [];
+    Static.__logger.info = (msg) => { infos.push(String(msg)); };
+    Static.skippedLogged = new Set();
+    Static.srcRootFolder = tmpTree({ "nubo-admin/a": "a", "nubo-desktop-client/a": "a" });
+    try {
+        const expected = [
+            { src: "nubo-admin", dist: "admin", exclude: ["next"] },
+            { src: "nubo-desktop-client", dist: "desktop" },
+        ];
+        assert.deepEqual(Static.folderList(), expected);
+        assert.deepEqual(Static.folderList(), expected);
+        assert.equal(infos.filter((m) => m.includes("nubo-portal")).length, 1, "logged once");
+        // the required folders are not skipped when missing (their build reports the error, as before)
+        Static.srcRootFolder = tmpTree({ "x": "x" });
+        assert.deepEqual(Static.folderList().map((d) => d.dist), ["admin", "desktop"]);
+    } finally {
+        Static.__logger.info = savedInfo;
+        Static.skippedLogged = savedLogged;
+        Static.srcRootFolder = savedRoot;
     }
 });
 
@@ -360,6 +390,75 @@ test("serve: the admin's index.html is sent with Cache-Control no-cache, hashed 
         assert.equal(r.status, 200);
         assert.equal(r.cc, "max-age=3600");
         r = await get("/html/admin/missing.html");
+        assert.equal(r.status, 404);
+    } finally {
+        server.close();
+        Static.webServer = saved.webServer;
+    }
+});
+
+// ---------------------------------------------------------------- web portal pages (SysAid 13793)
+
+test("noCachePage: the portal's index (and .html pages) too", () => {
+    assert.equal(Static.noCachePage("/html/portal/"), "/html/portal/index.html");
+    assert.equal(Static.noCachePage("/html/portal/?x=1"), "/html/portal/index.html");
+    assert.equal(Static.noCachePage("/html/portal/index.html"), "/html/portal/index.html");
+    assert.equal(Static.noCachePage("/html/portal/msal-redirect.html"), "/html/portal/msal-redirect.html");
+    assert.equal(Static.noCachePage("/html/portal/assets/index-abc.js"), null);
+    assert.equal(Static.noCachePage("/html/portal/../admin/index.html"), null);
+    assert.equal(Static.noCachePage("/html/portal"), null, "node-static redirects it to /html/portal/");
+    assert.equal(Static.noCachePage("/html/portalx/index.html"), null);
+});
+
+test("PORTAL_CSP: the portal's meta CSP (frame-ancestors only works as a header), img-src blob:, no form-action", () => {
+    const csp = Static.PORTAL_CSP;
+    assert.match(csp, /frame-ancestors 'none'/);
+    assert.match(csp, /img-src 'self' blob:/);
+    assert.doesNotMatch(csp, /form-action/);
+    const index = path.join(__dirname, "..", "static-src", "nubo-portal", "index.html");
+    if (fs.existsSync(index)) {
+        const m = fs.readFileSync(index, "utf8").match(/http-equiv="Content-Security-Policy" content="([^"]*)"/);
+        assert.ok(m, "the portal index.html has a CSP meta");
+        assert.equal(csp, m[1], "header = the portal's meta CSP");
+    }
+});
+
+test("serve: portal HTML gets CSP + nosniff + no-cache; portal assets and admin pages get no CSP", async () => {
+    const saved = { webServer: Static.webServer };
+    const root = tmpTree({
+        "html/portal/index.html": "<html>portal</html>",
+        "html/portal/msal-redirect.html": "<html></html>",
+        "html/portal/assets/index-abc.js": "js",
+        "html/admin/index.html": "<html>admin</html>",
+    });
+    Static.webServer = new nodestatic.Server(root, { cache: 3600 });
+    const server = http.createServer((req, res) => Static.serve(req, res));
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const get = (p) => new Promise((resolve, reject) => {
+        http.get({ host: "127.0.0.1", port: server.address().port, path: p }, (res) => {
+            let body = "";
+            res.on("data", (c) => { body += c; });
+            res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body }));
+        }).on("error", reject);
+    });
+    try {
+        for (const p of ["/html/portal/", "/html/portal/index.html", "/html/portal/msal-redirect.html"]) {
+            const r = await get(p);
+            assert.equal(r.status, 200, p);
+            assert.equal(r.headers["content-security-policy"], Static.PORTAL_CSP, p);
+            assert.equal(r.headers["x-content-type-options"], "nosniff", p);
+            assert.equal(r.headers["cache-control"], "no-cache", p);
+        }
+        let r = await get("/html/portal/");
+        assert.equal(r.body, "<html>portal</html>");
+        r = await get("/html/portal/assets/index-abc.js");
+        assert.equal(r.status, 200);
+        assert.equal(r.headers["content-security-policy"], undefined);
+        assert.equal(r.headers["cache-control"], "max-age=3600");
+        r = await get("/html/admin/");
+        assert.equal(r.headers["content-security-policy"], undefined, "admin unchanged");
+        assert.equal(r.headers["cache-control"], "no-cache");
+        r = await get("/html/portal/missing.html");
         assert.equal(r.status, 404);
     } finally {
         server.close();
