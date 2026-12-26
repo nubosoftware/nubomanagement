@@ -14,8 +14,9 @@ if [ "$1" == "supervisord" ]; then
   # copy static files. The admin tree is made exact (--delete): files an older image left in the host's
   # static-src (the Vue 2 admin's sources, its node_modules, old plugin copies) break the admin build.
   # src/plugins/ is kept: management manages the plugin copies there (it purges unbuilt and old ones itself).
+  # Only its .ignore is copied: without it Tailwind skips the plugin pages and their spacing classes are missing.
   mkdir -p /opt/nubomanagement/static-src/nubo-admin
-  rsync -a --delete --exclude '/src/plugins/' /opt/nubomanagement/static-image/nubo-admin/ /opt/nubomanagement/static-src/nubo-admin/ >> ${LOGFILE} 2>&1
+  rsync -a --delete --include '/src/plugins/.ignore' --exclude '/src/plugins/*' /opt/nubomanagement/static-image/nubo-admin/ /opt/nubomanagement/static-src/nubo-admin/ >> ${LOGFILE} 2>&1
   # the web portal (no plugins) is made exact too, so files of an older portal never reach its build
   if [ -d /opt/nubomanagement/static-image/nubo-portal ]; then
     mkdir -p /opt/nubomanagement/static-src/nubo-portal
