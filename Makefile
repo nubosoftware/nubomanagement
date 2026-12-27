@@ -102,13 +102,23 @@ docker: debs
 	cp $(nubo_proj_dir)/debs/latest/nubo-common-3.0-1.deb docker_build/debs/nubo-common.deb
 	sudo docker build -t nubomanagement:$(serv_version)-$(serv_buildid) docker_build/.
 
-docker-mobile-test:
-	docker build -t nubomanagement-mobile:$(serv_version)-$(serv_buildid) --build-arg dev=TRUE --build-arg BUILD_VER=$(serv_version)-$(serv_buildid) -f docker_build/Dockerfile-mobile .
+# The web portal's repository is private: fetch it here, with the access this checkout was cloned with, because the image
+# build has none (scripts/prepareStaticSrc.sh). scripts/.nubo-portal is gitignored.
+NUBO_PORTAL_REF ?= main
+NUBO_PORTAL_REPO ?= $(shell git remote get-url origin | sed -E 's,nubomanagement(\.git)?$$,nubo-portal.git,')
+
+portal-src:
+	rm -rf scripts/.nubo-portal
+	git clone --quiet --depth 1 --branch $(NUBO_PORTAL_REF) $(NUBO_PORTAL_REPO) scripts/.nubo-portal
+	rm -rf scripts/.nubo-portal/.git
+
+docker-mobile-test: portal-src
+	docker build -t nubomanagement-mobile:$(serv_version)-$(serv_buildid) --build-arg dev=TRUE --build-arg BUILD_VER=$(serv_version)-$(serv_buildid) --build-arg NUBO_PORTAL_REF=$(NUBO_PORTAL_REF) --build-arg REQUIRE_PORTAL=1 -f docker_build/Dockerfile-mobile .
 	docker tag nubomanagement-mobile:$(serv_version)-$(serv_buildid) docker.nubosoftware.com:5000/nubo/nubomanagement-mobile:test
 	docker push docker.nubosoftware.com:5000/nubo/nubomanagement-mobile:test
 
-docker-mobile:
-	docker build -t nubomanagement-mobile:$(serv_version)-$(serv_buildid) --build-arg BUILD_VER=$(serv_version)-$(serv_buildid) --no-cache --pull -f docker_build/Dockerfile-mobile .
+docker-mobile: portal-src
+	docker build -t nubomanagement-mobile:$(serv_version)-$(serv_buildid) --build-arg BUILD_VER=$(serv_version)-$(serv_buildid) --no-cache --pull --build-arg NUBO_PORTAL_REF=$(NUBO_PORTAL_REF) --build-arg REQUIRE_PORTAL=1 -f docker_build/Dockerfile-mobile .
 
 push-mobile: docker-mobile
 	docker tag nubomanagement-mobile:$(serv_version)-$(serv_buildid) docker.nubosoftware.com:5000/nubo/nubomanagement-mobile:$(serv_version)-$(serv_buildid)
