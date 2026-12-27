@@ -74,7 +74,9 @@ RUN ./scripts/attachEnterpriseMobileModule.sh
 # a new value rebuilds from here)
 ARG NUBO_ADMIN_REF=main
 ARG NUBO_PORTAL_REF=main
-RUN NUBO_ADMIN_REF="${NUBO_ADMIN_REF}" NUBO_PORTAL_REF="${NUBO_PORTAL_REF}" ./scripts/prepareStaticSrc.sh
+# 1 = no image without the web portal (scripts/.nubo-portal comes with "ADD scripts" after `make portal-src`)
+ARG REQUIRE_PORTAL=
+RUN NUBO_ADMIN_REF="${NUBO_ADMIN_REF}" NUBO_PORTAL_REF="${NUBO_PORTAL_REF}" REQUIRE_PORTAL="${REQUIRE_PORTAL}" ./scripts/prepareStaticSrc.sh
 
 # remove build-essntial
 RUN apt-get --purge autoremove -y build-essential git
