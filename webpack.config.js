@@ -42,6 +42,7 @@ module.exports = {
     createAdmin: './src/createAdmin.js',
     'scripts/installNuboApps': './src/scripts/installNuboApps.js',
     'scripts/testLoginLogout': './src/scripts/testLoginLogout.js',
+    'scripts/adminIpAllowlist': './src/scripts/adminIpAllowlist.js',
     'scripts/killPlatform': './src/scripts/killPlatform.js',
     'scripts/killSession': './src/scripts/killSession.js',
     'scripts/registerPlatform': './src/scripts/registerPlatform.js',
