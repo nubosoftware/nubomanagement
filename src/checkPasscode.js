@@ -16,6 +16,8 @@ var Notifications = require('./Notifications.js');
 let locale = require('./locale.js').locale;
 const _ = require('underscore');
 const LoginAttempts = require('./loginAttempts.js');
+const totpLock = require('./totpLock.js');
+const { getClientIp } = require('./clientIp.js');
 var eventLog = require('./eventLog.js');
 var EV_CONST = eventLog.EV_CONST;
 
@@ -64,6 +66,7 @@ function checkPasscode(req, res, loginObj) {
     var adminEmail = "";
     let alreadyCheckedPasscode = false;
     let isValidPasscode = false;
+    let isUserLocked = false;
 
     async.series([
         function(callback) {
@@ -118,7 +121,7 @@ function checkPasscode(req, res, loginObj) {
         },
         function(callback) {
             Common.db.User.findAll({
-                attributes: ['isactive', 'passcode', 'passcodetypechange', 'passcodetypeprev','passcodesalt'],
+                attributes: ['isactive', 'passcode', 'passcodetypechange', 'passcodetypeprev','passcodesalt', 'totplocked'],
                 where: {
                     orgdomain: login.getMainDomain(),
                     email: login.getEmail()
@@ -137,6 +140,7 @@ function checkPasscode(req, res, loginObj) {
                 dbPasscode = results[0].passcode;
                 passcodeSalt = results[0].passcodesalt;
                 isUserActive = results[0].isactive != null ? results[0].isactive : 0;
+                isUserLocked = !!results[0].totplocked;
                 passcodetypechange = results[0].passcodetypechange != null ? results[0].passcodetypechange : 0;
                 passcodeTypePrev = results[0].passcodetypeprev != null ? results[0].passcodetypeprev : 0;
                 callback(null);
@@ -235,6 +239,8 @@ function checkPasscode(req, res, loginObj) {
                     status = Common.STATUS_DISABLE_USER;
                     message = "User is inactive " + login.getUserName();
                     logger.info("checkPasscode: " + message);
+                    eventLog.createEvent(EV_CONST.EV_LOGIN_FAILED, login.getEmail(), login.getMainDomain(),
+                        `Login refused, the user is disabled, device: ${login.getDeviceID()}`, EV_CONST.WARN, null, null, getClientIp(req)).catch(() => {});
                 } else {
                     //inactive device
                     status = Common.STATUS_DISABLE_USER_DEVICE;
@@ -251,6 +257,21 @@ function checkPasscode(req, res, loginObj) {
                     callback(finish);
                 });
             });
+        },
+        function(callback) {
+            // locked by another device or by wrong OTP codes while this login token was open
+            if (!isUserLocked) {
+                return callback(null);
+            }
+            status = Common.STATUS_PASSWORD_LOCK;
+            message = totpLock.message;
+            Common.db.Orgs.findOne({
+                attributes: ['deviceapprovaltype'],
+                where: { maindomain: login.getMainDomain() }
+            }).then(org => {
+                deviceapprovaltype = org && org.deviceapprovaltype != null ? org.deviceapprovaltype : 0;
+                Common.redisClient.del('login_' + loginToken, () => callback(finish));
+            }).catch(callback);
         },
         function(callback) {
             if (Common.isEnterpriseEdition()) {
@@ -290,14 +311,18 @@ function checkPasscode(req, res, loginObj) {
                 return;
             }
 
-            LoginAttempts.checkAndUpdateAttempts(login.getEmail(), login.getDeviceID(), login.getMainDomain(), null, false).then(result => {
-                if (result.exceeded) {
+            totpLock.recordFailure(login.getEmail(), login.getMainDomain(), totpLock.getMaxPasscodeFailures()).then(result => {
+                if (result.locked) {
                     status = Common.STATUS_PASSWORD_LOCK;
-                    message = "You have incorrectly typed your passcode 3 times. An email was sent to you. Open your email to open your passcode.";
+                    message = totpLock.message;
+                    if (!result.newlyLocked) {
+                        Common.redisClient.del('login_' + loginToken, () => callback(finish));
+                        return;
+                    }
 
                     // Log account locked event
                     const lockedAccountInfo = `Account locked due to excessive failed login attempts, device: ${login.getDeviceID()}, client IP: ${clientIP}`;
-                    eventLog.createEvent(EV_CONST.EV_ACCOUNT_LOCKED, login.getEmail(), login.getMainDomain(), lockedAccountInfo, EV_CONST.ERR);
+                    eventLog.createEvent(EV_CONST.EV_ACCOUNT_LOCKED, login.getEmail(), login.getMainDomain(), lockedAccountInfo, EV_CONST.ERR, null, null, getClientIp(req));
 
                     findUserSendLockNotification(login.getEmail(), login.getDeviceID(), login.getActivationKey(), req).then(function(_deviceapprovaltype) {
                         deviceapprovaltype = _deviceapprovaltype;
@@ -314,7 +339,7 @@ function checkPasscode(req, res, loginObj) {
                     
                     // Log failed login attempt
                     const failedLoginInfo = `Failed login attempt, device: ${login.getDeviceID()}, client IP: ${clientIP}`;
-                    eventLog.createEvent(EV_CONST.EV_LOGIN_FAILED, login.getEmail(), login.getMainDomain(), failedLoginInfo, EV_CONST.WARN);
+                    eventLog.createEvent(EV_CONST.EV_LOGIN_FAILED, login.getEmail(), login.getMainDomain(), failedLoginInfo, EV_CONST.WARN, null, null, getClientIp(req));
                     
                     callback(finish);
                 }
@@ -381,10 +406,15 @@ function checkPasscode(req, res, loginObj) {
                 status = Common.STATUS_OK;
                 message = "Passcode checked";
                 login.setValidLogin(true);
+                if (login.checkValidLogin()) {
+                    // no second factor left: the common failure count starts again
+                    totpLock.clearFailures(login.getEmail(), login.getMainDomain())
+                        .catch(err => logger.error("checkPasscode. Could not clear login failures: " + err));
+                }
                 
                 // Log successful login event
                 const loginInfo = `User successful login, device: ${login.getDeviceID()}, client IP: ${clientIP}`;
-                eventLog.createEvent(EV_CONST.EV_LOGIN, login.getEmail(), login.getMainDomain(), loginInfo, EV_CONST.INFO);
+                eventLog.createEvent(EV_CONST.EV_LOGIN, login.getEmail(), login.getMainDomain(), loginInfo, EV_CONST.INFO, null, null, getClientIp(req));
             }
 
             login.save(callback);

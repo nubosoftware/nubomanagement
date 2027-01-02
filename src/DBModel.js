@@ -519,9 +519,34 @@ function initSequelize(dbname, user, password, host, port, options, callback,upg
             primaryKey: true
         },
         level: Sequelize.STRING,
-        actor: Sequelize.STRING
+        actor: Sequelize.STRING,
+        clientip: Sequelize.STRING(45)
     }, {
         timestamps: false
+    });
+
+    // IP allowlist of the admin area (adminIpAllowlist.js): one switch row, one row per address
+    db.AdminAccessConfig = sequelize.define('admin_access_config', {
+        id: {
+            type: Sequelize.INTEGER,
+            primaryKey: true
+        },
+        ipallowlist: Sequelize.INTEGER,
+    }, {
+        timestamps: false,
+        freezeTableName: true
+    });
+    db.AdminIpAllowlist = sequelize.define('admin_ip_allowlist', {
+        ip: {
+            type: Sequelize.STRING(45),
+            primaryKey: true
+        },
+        description: Sequelize.STRING,
+        createdby: Sequelize.STRING,
+        createdat: Sequelize.DATE,
+    }, {
+        timestamps: false,
+        freezeTableName: true
     });
 
     // define SessionHistory

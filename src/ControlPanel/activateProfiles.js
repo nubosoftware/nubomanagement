@@ -179,33 +179,9 @@ function activateProfilesToDB(res, email, domain, activate, callback) {
             }
         }).then(function() {
             require('../entraSsoHook.js').notify('onUserDisabled', email, 'user-disabled');
-            // add all the sessions of the user to suspend list
-            Common.redisClient.smembers('usersess_' + email, function(err, replies) {
-                if (err) {
-                    var errormsg = 'cant get sessions: ' + err;
-                    logger.info(errormsg);
-                    callback(errormsg);
-                    return;
-                }
-
-                if (replies && replies != "") {
-                    replies.forEach(function(row) {
-                        Common.redisClient.zadd('suspend_sessions', 0, row, function(err) {
-                            if (err) {
-                                var errormsg = 'cant add session to suspend list: ' + err;
-                                logger.info(errormsg);
-                                callback(errormsg, 0);
-                            }
-                            callback(null, 1);
-                        });
-                    });
-                } else {
-                    callback(null, 1);
-                }
-
-            });
-            // Common.redisClient.get
-
+            return suspendUserSessions(email);
+        }).then(function() {
+            callback(null, 1);
         }).catch(function(err) {
             var errormsg = 'Error on deactivate profile: ' + err;
             callback(errormsg, 0);
@@ -216,8 +192,22 @@ function activateProfilesToDB(res, email, domain, activate, callback) {
 
 }
 
+/** End a disabled user's running sessions (the cleaner closes what is on the suspend list). */
+function suspendUserSessions(email) {
+    return new Promise((resolve, reject) => {
+        Common.redisClient.smembers('usersess_' + email, (err, sessions) => {
+            if (err) {
+                return reject(new Error('cant get sessions: ' + err));
+            }
+            async.each(sessions || [], (sessionID, cb) => Common.redisClient.zadd('suspend_sessions', 0, sessionID, err => cb(err)),
+                err => err ? reject(new Error('cant add session to suspend list: ' + err)) : resolve());
+        });
+    });
+}
+
 var ActivateProfiles = {
-    get : activateProfiles
+    get : activateProfiles,
+    suspendUserSessions
 };
 
 module.exports = ActivateProfiles;

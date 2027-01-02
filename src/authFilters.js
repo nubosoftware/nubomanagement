@@ -5,6 +5,8 @@ var Session = sessionModule.Session;
 var Platform = require('./platform.js').Platform;
 var Common = require('./common.js');
 const logger = Common.getLogger(__filename);
+const { getClientIp } = require('./clientIp.js');
+const { checkAdminRequest } = require('./adminAccess.js');
 
 var filters = {
     'SESSID': 0,
@@ -39,8 +41,16 @@ function webAdminFilter(req, excludeList, callback) {
             }
             if (loginObj && loginObj.isValidLogin() && loginObj.getIsAdmin() == 1 && loginObj.getAdminConsoleLogin() == 1) {
                 //logger.info("adminLoginToken validated. userName: "+loginObj.loginParams.userName);
-                req.nubodata.adminLogin = loginObj;
-                callback(null);
+                loginObj.clientIP = getClientIp(req);
+                checkAdminRequest(req, loginObj).catch(err => {
+                    logger.error(`webAdminFilter: ${err}`);
+                    return 'Cannot check the admin account';
+                }).then(refused => {
+                    if (!refused) {
+                        req.nubodata.adminLogin = loginObj;
+                    }
+                    callback(refused);
+                });
             } else {
                 //logger.info("Invalid login for admin");
                 callback("Invalid login for admin");

@@ -12,6 +12,7 @@ var CommonUtils = require("./commonUtils.js");
 const Sequelize = require('sequelize');
 const Op = Sequelize.Op;
 var eventLog = require('./eventLog.js');
+const { getClientIp } = require('./clientIp.js');
 var EV_CONST = eventLog.EV_CONST;
 
 var MIN_DIFFERENT_DIGITS = 4;
@@ -216,7 +217,7 @@ function setPasscode(req, res, loginObj) {
                     response.message = "Invalid passcode";
                     // Log password validation failure
                     eventLog.createEvent(EV_CONST.EV_PASSWORD_OPERATION_FAILED, login.getEmail(), login.getMainDomain(), 
-                        "Password validation failed: " + response.message, EV_CONST.WARN);
+                        "Password validation failed: " + response.message, EV_CONST.WARN, null, null, getClientIp(req));
                     return callback(response.message);
                 } else {
                     decryptedPassword = passcode;
@@ -228,7 +229,7 @@ function setPasscode(req, res, loginObj) {
                 if (err) {
                     // Log password decryption failure
                     eventLog.createEvent(EV_CONST.EV_PASSWORD_OPERATION_FAILED, login.getEmail(), login.getMainDomain(), 
-                        "Password decryption failed: " + err, EV_CONST.WARN);
+                        "Password decryption failed: " + err, EV_CONST.WARN, null, null, getClientIp(req));
                     callback(err);
                     return;
                 }
@@ -300,7 +301,7 @@ function setPasscode(req, res, loginObj) {
                 
                 // Log successful password change
                 eventLog.createEvent(EV_CONST.EV_PASSWORD_CHANGE, login.getEmail(), login.getMainDomain(), 
-                    "User password successfully changed, device: " + login.getDeviceID(), EV_CONST.INFO);
+                    "User password successfully changed, device: " + login.getDeviceID(), EV_CONST.INFO, null, null, getClientIp(req));
             }
 
             login.save(callback);

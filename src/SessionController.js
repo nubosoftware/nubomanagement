@@ -2029,7 +2029,7 @@ async function logoutUserImp(req, res, login) {
         const User = require('./user.js');
         const domain = await User.getUserDomainPromise(email);
         const logoutInfo = `User logout, session ID: ${session.params.sessid}, device: ${deviceID}`;
-        eventLog.createEvent(EV_CONST.EV_LOGOUT, email, domain, logoutInfo, EV_CONST.INFO);
+        eventLog.createEvent(EV_CONST.EV_LOGOUT, email, domain, logoutInfo, EV_CONST.INFO, null, null, require('./clientIp.js').getClientIp(req));
 
         // end session
         await endSession(session.params.sessid,"logoutUser",doNotRemoveLoginToken);

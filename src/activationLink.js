@@ -12,6 +12,7 @@ const { Op, QueryTypes } = require('sequelize');
 const qs = require('qs');
 var eventLog = require('./eventLog.js');
 var EV_CONST = eventLog.EV_CONST;
+const { getClientIp } = require('./clientIp.js');
 const totpLock = require('./totpLock.js');
 
 var ActivationLink = {
@@ -297,7 +298,7 @@ function activationLink(req, res, next) {
                     status = 0;
                     msg = "Password unlocked!";
                     const unlockInfo = `Account unlocked via activation link, device: ${row.deviceid}, unlock method: activation_link`;
-                    eventLog.createEvent(EV_CONST.EV_ACCOUNT_UNLOCKED, email, maindomain, unlockInfo, EV_CONST.INFO);
+                    eventLog.createEvent(EV_CONST.EV_ACCOUNT_UNLOCKED, email, maindomain, unlockInfo, EV_CONST.INFO, null, null, getClientIp(req));
                     cb(msg);
                 }).catch(function (err) {
                     status = ActivationLink.STATUS_INTERNAL_ERROR;

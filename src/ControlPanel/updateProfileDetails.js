@@ -11,6 +11,7 @@ var url = require('url');
 var https = require('https');
 var eventLog = require('../eventLog.js');
 var EV_CONST = eventLog.EV_CONST;
+const { checkAdminPassword } = require('../adminPasswordPolicy.js');
 
 function loadAdminParamsFromSession(req, res, callback) {
     setting.loadAdminParamsFromSession(req, res, callback);
@@ -59,13 +60,33 @@ function updateProfileDetails(req, res, next) {
         } else {
             var domain = "nubosoftware.com";
         }
-        var adminEmail = (login && typeof login.getEmail === 'function') ? login.getEmail() : null;
 
-        updateProfileDetailsInDB(res, first, last, officePhone, mobilePhone, manager, country, email, domain,recording,req.params, adminEmail);
+        brokenAdminPasswordRule(email, domain, req.params.password).then(broken => {
+            if (broken) {
+                res.send({ status : 0, message : broken });
+                return;
+            }
+            updateProfileDetailsInDB(res, first, last, officePhone, mobilePhone, manager, country, email, domain,recording,req.params, login);
+        }).catch(err => {
+            logger.error(`updateProfileDetails: ${err}`);
+            res.send({ status : 0, message : 'Internal error' });
+        });
     });
 }
 
-function updateProfileDetailsInDB(res, first, last, officePhone, mobilePhone, manager, country, email, domain,recording,params, adminEmail) {
+/** The Admin Portal password rules apply when the user is an administrator. */
+async function brokenAdminPasswordRule(email, domain, password) {
+    if (password == undefined) {
+        return null;
+    }
+    const user = await Common.db.User.findOne({ attributes: ['isadmin'], where: { email, orgdomain: domain } });
+    if (!user || Number(user.isadmin) !== 1) {
+        return null;
+    }
+    return checkAdminPassword(password, email, await require('../setPasscode.js').getAdminSecurityConfig(domain));
+}
+
+function updateProfileDetailsInDB(res, first, last, officePhone, mobilePhone, manager, country, email, domain,recording,params, adminLogin) {
 
     let obj = {
         firstname : first,
@@ -117,17 +138,19 @@ function updateProfileDetailsInDB(res, first, last, officePhone, mobilePhone, ma
                 orgdomain : domain
             }
         }).then(function() {
-            eventLog.logAdminEvent(adminEmail, EV_CONST.EV_EDIT_PROFILE, email, domain,
+            eventLog.logAdminEvent(adminLogin, EV_CONST.EV_EDIT_PROFILE, email, domain,
                 `Updated user ${email} details`, EV_CONST.INFO);
             if (passwordChanged) {
-                eventLog.logAdminEvent(adminEmail, EV_CONST.EV_PASSWORD_CHANGE, email, domain,
+                eventLog.logAdminEvent(adminLogin, EV_CONST.EV_PASSWORD_CHANGE, email, domain,
                     `Admin changed password for user ${email}`, EV_CONST.WARN);
             }
             if (newIsActive === 0 && prevIsActive !== 0) {
                 require('../entraSsoHook.js').notify('onUserDisabled', email, 'user-disabled');
+                require('./activateProfiles.js').suspendUserSessions(email)
+                    .catch(err => logger.error(`updateProfileDetailsInDB: ${err}`));
             }
             if (newIsActive !== undefined && newIsActive !== prevIsActive) {
-                eventLog.logAdminEvent(adminEmail,
+                eventLog.logAdminEvent(adminLogin,
                     newIsActive === 1 ? EV_CONST.EV_ACTIVATE_PROFILE : EV_CONST.EV_DEACTIVATE_PROFILE,
                     email, domain,
                     `${newIsActive === 1 ? 'Activated' : 'Deactivated'} user ${email}`, EV_CONST.INFO);

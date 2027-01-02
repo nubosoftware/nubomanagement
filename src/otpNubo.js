@@ -14,6 +14,7 @@ let locale = require('./locale.js').locale;
 const totp = require("totp-generator");
 const commonUtils = require('./commonUtils.js');
 const totpLock = require('./totpLock.js');
+const otpSecret = require('./otpSecret.js');
 
 
 function sendUserOtpCode(login, logger, callback) {
@@ -136,7 +137,7 @@ async function verifyTotp(login, code, logger) {
     const email = login.getEmail();
     const orgdomain = login.getMainDomain();
     const result = await Common.sequelize.transaction(async transaction => {
-        // All devices for this user share one sequence of attempts.
+        // All devices and login factors of this user share one count of failures (totpLock.js).
         const user = await Common.db.User.findOne({
             attributes: ['email', 'totpattempts', 'totplocked'],
             where: { email, orgdomain },
@@ -166,22 +167,20 @@ async function verifyTotp(login, code, logger) {
             } catch (err) {
                 return { status: Common.STATUS_ERROR, message: "Invalid new OTP token" };
             }
-            await activation.update({ otp_token: code }, { transaction });
-            return {};
+            await activation.update({ otp_token: otpSecret.encryptSecret(code) }, { transaction });
+            return { enrolled: true };
         }
 
         let expected;
         try {
-            expected = totp(activation.otp_token);
+            expected = totp(otpSecret.decryptSecret(activation.otp_token));
         } catch (err) {
             logger.error("Invalid stored OTP token");
             return { status: Common.STATUS_ERROR, message: "Invalid OTP token" };
         }
 
         if (expected !== code) {
-            const attempts = user.totpattempts + 1;
-            const locked = attempts >= totpLock.getMaxFailures();
-            await user.update({ totpattempts: attempts, totplocked: locked }, { transaction });
+            const { locked } = await totpLock.countFailure(user, totpLock.getMaxFailures(), transaction);
             if (locked) {
                 return {
                     status: Common.STATUS_PASSWORD_LOCK,
@@ -192,8 +191,9 @@ async function verifyTotp(login, code, logger) {
             return { status: Common.STATUS_PASSWORD_NOT_MATCH, message: "OTP token does not match" };
         }
 
-        if (user.totpattempts > 0) {
-            await user.update({ totpattempts: 0 }, { transaction });
+        if (!otpSecret.isEncrypted(activation.otp_token)) {
+            // a plain secret of an earlier version that the upgrade did not reach
+            await activation.update({ otp_token: otpSecret.encryptSecret(activation.otp_token) }, { transaction });
         }
         return {};
     });
@@ -202,6 +202,9 @@ async function verifyTotp(login, code, logger) {
         login.setValidSecondAuth(true);
         if (login.checkValidLogin()) {
             login.setValidLogin(true);
+            if (!result.enrolled) {
+                await totpLock.clearFailures(email, orgdomain);
+            }
         }
         await new Promise((resolve, reject) => {
             login.save(err => err ? reject(err) : resolve());
@@ -226,8 +229,18 @@ function checkUserOtpCodeSMS(login, SMSCode, logger, callback) {
 
     var message;
     var status;
+    var newlyLocked = false;
 
     async.series([
+        function(callback) {
+            totpLock.isLocked(email, login.getMainDomain()).then(locked => {
+                if (locked) {
+                    message = totpLock.message;
+                    status = Common.STATUS_PASSWORD_LOCK;
+                }
+                callback(locked ? finish : null);
+            }).catch(callback);
+        },
 
         function(callback) {
             if (login.loginParams.secondauthmethod == Common.SECOND_AUTH_METHOD_OTP || login.loginParams.secondauthmethod == Common.SECOND_AUTH_METHOD_BIOMETRIC_OR_OTP) {
@@ -266,16 +279,21 @@ function checkUserOtpCodeSMS(login, SMSCode, logger, callback) {
                 return;
             } else {
 
-                //login.save(callback);
-                var userOtpRetries = login.getOtpCounter();
-                if (userOtpRetries >= Common.otpMaxTries) {
-                    message = "user exceeded number of OTP password retires";
-                    status = Common.STATUS_OTP_MAX_TRIES;
-                    return callback(finish);
-                }
-                message = `Invalid OTP Code`;
-                status = Common.STATUS_PASSWORD_NOT_MATCH;
-                callback(finish);
+                totpLock.recordFailure(email, login.getMainDomain(), totpLock.getMaxFailures()).then(result => {
+                    if (result.locked) {
+                        message = totpLock.message;
+                        status = Common.STATUS_PASSWORD_LOCK;
+                        newlyLocked = result.newlyLocked;
+                    } else if (login.getOtpCounter() >= Common.otpMaxTries) {
+                        // this code is used up: the app offers a new one. The common count goes on.
+                        message = "user exceeded number of OTP password retires";
+                        status = Common.STATUS_OTP_MAX_TRIES;
+                    } else {
+                        message = `Invalid OTP Code`;
+                        status = Common.STATUS_PASSWORD_NOT_MATCH;
+                    }
+                    callback(finish);
+                }).catch(callback);
             }
         },
         function(callback) {
@@ -283,6 +301,8 @@ function checkUserOtpCodeSMS(login, SMSCode, logger, callback) {
             if (login.checkValidLogin()) {
                 logger.info("Valid login!");
                 login.setValidLogin(true);
+                totpLock.clearFailures(email, login.getMainDomain())
+                    .catch(err => logger.error("checkUserOtpCode. Could not clear login failures: " + err));
             }
             login.save(callback);
         }
@@ -292,7 +312,7 @@ function checkUserOtpCodeSMS(login, SMSCode, logger, callback) {
             return callback(err);
         }
 
-        callback(null, message, status);
+        callback(null, message, status, newlyLocked);
     });
 
 }

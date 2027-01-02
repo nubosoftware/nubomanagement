@@ -652,6 +652,7 @@ function setPublicServiceServer(server) {
 
 
     // html server that serve static web client - admin and desktop
+    server.get(["/html/admin", "/html/admin/*"], require('./adminIpAllowlist.js').guardPages);
     server.get("/html/*", require('./staticFolders').serve);
     // const staticPath = path.join(Common.rootDir,'static');
     // var htmlServer = new nodestatic.Server(staticPath, {
