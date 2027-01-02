@@ -4,6 +4,7 @@ var Common = require('./common.js');
 var logger = Common.getLogger(__filename);
 var Login = require('./login.js');
 var async = require('async');
+const totpLock = require('./totpLock.js');
 
 
 function checkBiometric(req, res,next) {
@@ -106,6 +107,8 @@ function checkBiometric(req, res,next) {
             if (login.checkValidLogin()) {
                 logger.info("Valid login!");
                 login.setValidLogin(true);
+                totpLock.clearFailures(login.getEmail(), login.getMainDomain())
+                    .catch(err => logger.error("checkBiometric. Could not clear login failures: " + err));
             }
             login.save(callback);
         }

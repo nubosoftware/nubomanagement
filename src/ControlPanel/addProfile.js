@@ -77,9 +77,8 @@ function addProfile(req, res, next) {
         } else {
             var domain = "nubosoftware.com";
         }
-        var adminEmail = (login && typeof login.getEmail === 'function') ? login.getEmail() : null;
 
-        addProfileToDB(res, first, last, email, manager, country, officePhone, mobilePhone, domain,password,req.params, adminEmail);
+        addProfileToDB(res, first, last, email, manager, country, officePhone, mobilePhone, domain,password,req.params, login);
 
     });
 
@@ -94,7 +93,7 @@ function validateEmail(email) {
     return re.test(email);
 }
 
-function addProfileToDB(res, first, last, email, manager, country, officePhone, mobilePhone, domain,password,params, adminEmail) {
+function addProfileToDB(res, first, last, email, manager, country, officePhone, mobilePhone, domain,password,params, adminLogin) {
     var errorMsg = "Failed to add profile";
 	email = email.toLowerCase();
 
@@ -159,7 +158,7 @@ function addProfileToDB(res, first, last, email, manager, country, officePhone, 
             }).then(function(results) {
                 userUtils.postNewUserProcedure(email, domain, logger, function(err) {
                     User.createUserApplicationNotif(email, domain);
-                    eventLog.logAdminEvent(adminEmail, EV_CONST.EV_ADD_PROFILE, email, domain,
+                    eventLog.logAdminEvent(adminLogin, EV_CONST.EV_ADD_PROFILE, email, domain,
                         `Created user ${email}`, EV_CONST.INFO);
                     res.send({
                         status : '1',

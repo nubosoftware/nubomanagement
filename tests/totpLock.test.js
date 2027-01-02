@@ -23,9 +23,11 @@ function setup(t, totpMaxFailures) {
     let pending = Promise.resolve();
     let attempts = 0;
     let locked = 0;
+    let complete = true;
     let notifications = 0;
     const authenticated = [];
     const deleted = [];
+    const events = [];
     const logger = { info() {}, error() {}, user() {}, device() {} };
     const activations = new Map([['a', secret], ['b', secret], ['new', '']]);
     const common = {
@@ -33,6 +35,9 @@ function setup(t, totpMaxFailures) {
         otpMaxTries: 2,
         totpMaxFailures,
         otpLockDevice: false,
+        encKey: 'k',
+        enc: text => 'enc:' + Buffer.from(text).toString('hex') + ':iv',
+        dec: text => Buffer.from(text.split(':')[1], 'hex').toString(),
         getLogger: () => logger,
         isEnterpriseEdition: () => false,
         sequelize: {
@@ -94,7 +99,7 @@ function setup(t, totpMaxFailures) {
         this.getActivationKey = () => device;
         this.getDeviceID = () => device;
         this.setValidSecondAuth = () => {};
-        this.checkValidLogin = () => true;
+        this.checkValidLogin = () => complete;
         this.setValidLogin = () => authenticated.push(token);
         this.increaseOtpCounter = () => {};
         this.getOtpCounter = () => 2;
@@ -108,7 +113,12 @@ function setup(t, totpMaxFailures) {
     t.mock.module('../src/SmsNotification.js', { defaultExport: {} });
     t.mock.module('../src/locale.js', { defaultExport: {} });
     t.mock.module('../src/commonUtils.js', { defaultExport: {} });
-    t.mock.module('../src/eventLog.js', { defaultExport: {} });
+    t.mock.module('../src/eventLog.js', {
+        defaultExport: {
+            EV_CONST: { EV_ACCOUNT_LOCKED: 'locked', EV_LOGIN_FAILED: 'failed', ERR: 'err', WARN: 'warning' },
+            async createEvent(type, email, domain, info, level, callback, actor, clientip) { events.push([type, clientip]); }
+        }
+    });
     t.mock.module('../src/checkPasscode.js', {
         defaultExport: {
             async findUserSendLockNotification() {
@@ -117,7 +127,7 @@ function setup(t, totpMaxFailures) {
             }
         }
     });
-    for (const module of ['otp.js', 'otpNubo.js', 'loginAttempts.js', 'totpLock.js']) {
+    for (const module of ['otp.js', 'otpNubo.js', 'otpSecret.js', 'totpLock.js']) {
         try {
             delete require.cache[require.resolve('../src/' + module)];
         } catch (err) {
@@ -133,11 +143,16 @@ function setup(t, totpMaxFailures) {
             return new Promise(resolve => {
                 checkOtpAuth({
                     params: { loginToken: token, OTPCode },
+                    headers: { 'x-client-ip': '::ffff:10.0.0.7' },
                     connection: {}
                 }, { send: resolve });
             });
         },
         get attempts() { return attempts; },
+        get events() { return events; },
+        get storedSecret() { return key => activations.get(key); },
+        set complete(value) { complete = value; },
+        lock: require('../src/totpLock.js'),
         set limit(value) { common.totpMaxFailures = value; },
         get notifications() { return notifications; },
         authenticated,
@@ -179,10 +194,60 @@ test('simultaneous attempts reach one lock and send one notification', async t =
     assert.equal(ctx.notifications, 1);
 });
 
-test('SMS keeps its existing retry status and does not count as a TOTP failure', async t => {
+test('wrong SMS codes count towards the same lock, also after a new code was sent', async t => {
     const ctx = setup(t);
-    assert.equal((await ctx.check('sms:1', ctx.wrongCode)).status, statuses.STATUS_OTP_MAX_TRIES);
+    for (let attempt = 0; attempt < 4; attempt++) {
+        // the login token's own counter is over otpMaxTries: the app is told to offer a new code
+        assert.equal((await ctx.check('sms:1', ctx.wrongCode)).status, statuses.STATUS_OTP_MAX_TRIES);
+    }
+    assert.equal((await ctx.check('sms:2', ctx.wrongCode)).status, statuses.STATUS_PASSWORD_LOCK);
+    assert.equal((await ctx.check('sms:3', '654321')).status, statuses.STATUS_PASSWORD_LOCK);
+    assert.equal(ctx.notifications, 1);
+    assert.deepEqual(ctx.authenticated, []);
+    assert.deepEqual(ctx.deleted, ['login_sms:2', 'login_sms:3']);
+    assert.deepEqual(ctx.events.at(-1), ['locked', '10.0.0.7']);
+});
+
+test('NIS example: three wrong passcodes, then two wrong codes reach a limit of five', async t => {
+    for (const device of ['a', 'sms']) {
+        await t.test(device, async t => {
+            const ctx = setup(t);
+            for (let i = 0; i < 3; i++) {
+                assert.equal((await ctx.lock.recordFailure('totp@example.test', 'example.test', 5)).locked, false);
+            }
+            assert.notEqual((await ctx.check(device + ':1', ctx.wrongCode)).status, statuses.STATUS_PASSWORD_LOCK);
+            assert.equal((await ctx.check(device + ':1', ctx.wrongCode)).status, statuses.STATUS_PASSWORD_LOCK);
+        });
+    }
+});
+
+test('a valid code clears the count only when the login is complete', async t => {
+    const ctx = setup(t);
+    await ctx.check('a:1', ctx.wrongCode);
+    ctx.complete = false;
+    assert.equal((await ctx.check('a:1', ctx.code)).status, statuses.STATUS_OK);
+    assert.equal(ctx.attempts, 1);
+    ctx.complete = true;
+    assert.equal((await ctx.check('a:1', ctx.code)).status, statuses.STATUS_OK);
     assert.equal(ctx.attempts, 0);
+});
+
+test('a passcode limit of 0 never locks', async t => {
+    const ctx = setup(t);
+    for (let i = 0; i < 9; i++) {
+        assert.equal((await ctx.lock.recordFailure('totp@example.test', 'example.test', 0)).locked, false);
+    }
+});
+
+test('secrets are stored encrypted: a new one at registration, an old plain one at its next valid code', async t => {
+    const ctx = setup(t);
+    await ctx.check('new:1', secret);
+    assert.match(ctx.storedSecret('new'), /^enc:/);
+    assert.equal((await ctx.check('new:2', ctx.code)).status, statuses.STATUS_OK);
+    assert.equal(ctx.storedSecret('a'), secret);
+    assert.equal((await ctx.check('a:1', ctx.code)).status, statuses.STATUS_OK);
+    assert.match(ctx.storedSecret('a'), /^enc:/);
+    assert.equal((await ctx.check('a:2', ctx.code)).status, statuses.STATUS_OK);
 });
 
 test('the configured TOTP failure limit determines when the account locks', async t => {

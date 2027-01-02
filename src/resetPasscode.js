@@ -177,7 +177,7 @@ function resetPasscode(req, res, loginObj) {
 
                                             // Log password reset event
                                             var resetInfo = `Password reset initiated for device: ${deviceid}, device type: ${devicetype}, approval type: ${deviceapprovaltype}`;
-                                            eventLog.createEvent(EV_CONST.EV_RESET_PASSCODE, email, emailDomain, resetInfo, EV_CONST.INFO);
+                                            eventLog.createEvent(EV_CONST.EV_RESET_PASSCODE, email, emailDomain, resetInfo, EV_CONST.INFO, null, null, require('./clientIp.js').getClientIp(req));
 
                                             var senderEmail = Common.emailSender.senderEmail;
                                             var senderName = Common.emailSender.senderName;

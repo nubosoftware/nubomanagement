@@ -9,7 +9,9 @@ var ThreadedLogger = require('./ThreadedLogger.js');
 var url = require('url');
 var path = require('path');
 const otpNubo = require('./otpNubo');
-const LoginAttempts = require('./loginAttempts.js');
+const totpLock = require('./totpLock.js');
+const eventLog = require('./eventLog.js');
+const { getClientIp } = require('./clientIp.js');
 const checkPasscode = require('./checkPasscode.js');
 
 
@@ -47,11 +49,12 @@ async function checkOtpAuth(req, res) {
         let newlyLocked = false;
         // Check OTP code
         const otpProvider = getOTPProvider();
-        const nativeTotp = otpProvider === otpNubo && login.loginParams.otptype != 1;
+        // our own SMS and authenticator codes; both count failures and lock in totpLock.js
+        const nativeOtp = otpProvider === otpNubo;
         await new Promise((resolve, reject) => {
             otpProvider.checkUserOtpCode(login, OTPCode, logger, (err, message, status, lockedNow) => {
                 if (err) return reject(err);
-                newlyLocked = nativeTotp && lockedNow;
+                newlyLocked = nativeOtp && lockedNow;
                 if (message) {
                     response.message = message;
                     response.status = status;
@@ -65,12 +68,35 @@ async function checkOtpAuth(req, res) {
             }, Common);
         });
 
+        if (!nativeOtp) {
+            // external provider: count its refusals when otpLockDevice is on
+            if (isValidOtp) {
+                if (login.checkValidLogin()) {
+                    await totpLock.clearFailures(login.getEmail(), login.getMainDomain());
+                }
+            } else if (Common.otpLockDevice === true) {
+                const result = await totpLock.recordFailure(login.getEmail(), login.getMainDomain(), totpLock.getMaxFailures());
+                if (result.locked) {
+                    response.status = Common.STATUS_PASSWORD_LOCK;
+                    response.message = totpLock.message;
+                    newlyLocked = result.newlyLocked;
+                }
+            }
+        }
+
+        if (newlyLocked || response.status === Common.STATUS_PASSWORD_NOT_MATCH || response.status === Common.STATUS_OTP_MAX_TRIES) {
+            const EV_CONST = eventLog.EV_CONST;
+            eventLog.createEvent(newlyLocked ? EV_CONST.EV_ACCOUNT_LOCKED : EV_CONST.EV_LOGIN_FAILED, login.getEmail(), login.getMainDomain(),
+                `${newlyLocked ? 'Account locked due to excessive failed login attempts' : 'Failed login attempt'} (OTP code), device: ${login.getDeviceID()}`,
+                newlyLocked ? EV_CONST.ERR : EV_CONST.WARN, null, null, getClientIp(req)).catch(() => {});
+        }
+
         // Handle login attempts
-        if (nativeTotp && response.status === Common.STATUS_PASSWORD_LOCK) {
+        if (response.status === Common.STATUS_PASSWORD_LOCK) {
             // Keep the lock response even if token cleanup or notification fails.
             await new Promise((resolve, reject) => {
                 Common.redisClient.del('login_' + loginToken, err => err ? reject(err) : resolve());
-            }).catch(err => logger.error("Could not delete locked TOTP login: " + err));
+            }).catch(err => logger.error("Could not delete locked login: " + err));
 
             if (newlyLocked) {
                 try {
@@ -78,7 +104,7 @@ async function checkOtpAuth(req, res) {
                         login.getEmail(), login.getDeviceID(), login.getActivationKey(), req
                     );
                 } catch (err) {
-                    logger.error("Could not send TOTP lock notification: " + err);
+                    logger.error("Could not send lock notification: " + err);
                 }
             }
             if (response.deviceapprovaltype == null) {
@@ -87,36 +113,6 @@ async function checkOtpAuth(req, res) {
                     where: { maindomain: login.getMainDomain() }
                 });
                 response.deviceapprovaltype = org?.deviceapprovaltype ?? 0;
-            }
-        } else if (!nativeTotp && Common.otpLockDevice === true) {
-            if (!isValidOtp) {
-                // Increment attempts on failure
-                const result = await LoginAttempts.checkAndUpdateAttempts(
-                    login.getEmail(), 
-                    login.getDeviceID(), 
-                    login.getMainDomain(), 
-                    null, 
-                    false
-                );
-                if (result.exceeded) {
-                    response.status = Common.STATUS_PASSWORD_LOCK;
-                    response.message = "You have incorrectly typed your OTP code too many times. Please contact your administrator.";
-                    const deviceapprovaltype = await checkPasscode.findUserSendLockNotification(login.getEmail(), login.getDeviceID(), login.getActivationKey(), req);
-                    response.deviceapprovaltype = deviceapprovaltype;
-                    // Delete login token
-                    await new Promise((resolve) => {
-                        Common.redisClient.del('login_' + loginToken, () => resolve());
-                    });
-                }
-            } else {
-                // Reset attempts on success
-                await LoginAttempts.checkAndUpdateAttempts(
-                    login.getEmail(), 
-                    login.getDeviceID(), 
-                    login.getMainDomain(), 
-                    null, 
-                    true
-                );
             }
         }
 

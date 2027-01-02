@@ -272,7 +272,7 @@ async function activate(req, res) {
         });
 
         // Create events in Eventlog
-        createLogEvents(deviceid, email, domainEmail, first, last, regid, currentDate, deviceType, token, function (err) {
+        createLogEvents(deviceid, email, domainEmail, first, last, regid, currentDate, deviceType, token, getClientIp(req), function (err) {
             if (err) {
                 logger.info('createLogEvents error:' + err);
             }
@@ -665,10 +665,11 @@ function checkDOS(clientIP) {
 
 // Event log Const
 var EV_CONST = eventLog.EV_CONST;
+const { getClientIp } = require('./clientIp.js');
 var EV_CREATE_PLAYER = EV_CONST.EV_CREATE_PLAYER;
 var INFO = EV_CONST.INFO;
 
-function createLogEvents(deviceid, email, domain, firstName, lastName, regid, creationData, deviceType, activationKey) {
+function createLogEvents(deviceid, email, domain, firstName, lastName, regid, creationData, deviceType, activationKey, clientip) {
     var eventtype = EV_CREATE_PLAYER;
     var extra_info = 'email:' + email + ' firstName:' + firstName + ' lastName:' + lastName +
         ' regid:' + regid + ' creationData:' + creationData + ' deviceType:' + deviceType +
@@ -679,7 +680,7 @@ function createLogEvents(deviceid, email, domain, firstName, lastName, regid, cr
         if (err) {
             logger.error(err);
         }
-    });
+    }, null, clientip);
 }
 
 /**

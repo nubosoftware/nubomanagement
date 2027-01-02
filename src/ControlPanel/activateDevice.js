@@ -183,14 +183,13 @@ function activateDevice(req, res, next) {
             }
         }
 
-        var adminEmail = (login && typeof login.getEmail === 'function') ? login.getEmail() : null;
         var maindomain = (login && login.loginParams) ? login.loginParams.mainDomain : null;
-        checkIfDeviceIsInDB(res, email, imei, activate, adminEmail, maindomain);
+        checkIfDeviceIsInDB(res, email, imei, activate, login, maindomain);
 
     });
 }
 
-function checkIfDeviceIsInDB(res, email, imei, activate, adminEmail, maindomain) {
+function checkIfDeviceIsInDB(res, email, imei, activate, adminLogin, maindomain) {
 
     // before activate profile, check if he's found in database
     Common.db.UserDevices.findAll({
@@ -218,13 +217,13 @@ function checkIfDeviceIsInDB(res, email, imei, activate, adminEmail, maindomain)
             return;
 
         } else {
-            activateDeviceToDB(res, email, imei, activate, adminEmail, maindomain);
+            activateDeviceToDB(res, email, imei, activate, adminLogin, maindomain);
         }
     });
 
 }
 
-function activateDeviceToDB(res, email, imei, activate, adminEmail, maindomain) {
+function activateDeviceToDB(res, email, imei, activate, adminLogin, maindomain) {
     var msg = "";
 
     // activate the required device
@@ -238,7 +237,7 @@ function activateDeviceToDB(res, email, imei, activate, adminEmail, maindomain) 
                 imei : imei
             }
         }).then(function() {
-            eventLog.logAdminEvent(adminEmail, EV_CONST.EV_ACTIVATE_DEVICE, email, maindomain,
+            eventLog.logAdminEvent(adminLogin, EV_CONST.EV_ACTIVATE_DEVICE, email, maindomain,
                 `Enabled device ${imei} of user ${email}`, EV_CONST.INFO);
             res.send({
                 status : '1',
@@ -267,7 +266,7 @@ function activateDeviceToDB(res, email, imei, activate, adminEmail, maindomain) 
         }).then(function() {
              require('../entraSsoHook.js').notify('onDeviceDeleted', email, imei, 'device-disabled');
              addUserDeviceToSuspendList(email, imei);
-             eventLog.logAdminEvent(adminEmail, EV_CONST.EV_DEACTIVATE_DEVICE, email, maindomain,
+             eventLog.logAdminEvent(adminLogin, EV_CONST.EV_DEACTIVATE_DEVICE, email, maindomain,
                 `Disabled device ${imei} of user ${email}`, EV_CONST.WARN);
              res.send({
                 status : '0',

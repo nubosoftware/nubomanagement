@@ -4,6 +4,7 @@ var logger = Common.getLogger(__filename);
 var eventLog = require('./eventLog.js');
 var EV_CONST = eventLog.EV_CONST;
 const totpLock = require('./totpLock.js');
+const { getClientIp } = require('./clientIp.js');
 
 function resendUnlockPasswordLink(req, res, next) {
     var activationKey = req.params.activationKey;
@@ -115,7 +116,7 @@ function unlockPassword(req, res, next) {
                 
                 // Log account unlock event with unlock method
                 const unlockInfo = `Account unlocked via email link, device: ${deviceID}, unlock method: email`;
-                eventLog.createEvent(EV_CONST.EV_ACCOUNT_UNLOCKED, email, mainDomain, unlockInfo, EV_CONST.INFO);
+                eventLog.createEvent(EV_CONST.EV_ACCOUNT_UNLOCKED, email, mainDomain, unlockInfo, EV_CONST.INFO, null, null, getClientIp(req));
                 
                 res.send({
                     status : Common.STATUS_OK,

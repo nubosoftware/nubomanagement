@@ -10,6 +10,7 @@ var Config = require('./config.js');
 var CommonUtils = require("./commonUtils.js");
 var eventLog = require('./eventLog.js');
 var EV_CONST = eventLog.EV_CONST;
+const { normalizeIp } = require('./clientIp.js');
 var jwt = require('jsonwebtoken');
 const totpLock = require('./totpLock.js');
 const { exemptFromMinPlayerVersion, isPortalDeviceId } = require('./portalDevice.js');
@@ -749,6 +750,8 @@ function validateActivation(activationKey, deviceID, userdata, activationdata, u
                         adminEmail: adminEmail,
                         adminName: adminName
                     }
+                    eventLog.createEvent(EV_CONST.EV_LOGIN_FAILED, userData.email, userData.domain,
+                        `Login refused, the user is disabled, device: ${deviceID}`, EV_CONST.WARN, null, null, normalizeIp(clientIP)).catch(() => {});
                     callback(finish);
                     return;
                 }
@@ -784,7 +787,7 @@ function validateActivation(activationKey, deviceID, userdata, activationdata, u
                         var extra_info = `Attempt to login from a blocked device. device name: ${userDevice.devicename}, device id: ${deviceid}`;
                         eventLog.createEvent(EV_CONST.EV_DEVICE_TYPE_BLOCKED, email, maindomain, extra_info, EV_CONST.WARN, function(err) {
                             if(err) logger.error("createEvent failed with err: " + err);
-                        });
+                        }, null, normalizeIp(clientIP));
                         callback(finish);
                         return;
                     }
@@ -800,7 +803,7 @@ function validateActivation(activationKey, deviceID, userdata, activationdata, u
                         var extra_info = `Attempt to login from a disabled device. device name: ${userDevice.devicename}, device id: ${deviceid}`;
                         eventLog.createEvent(EV_CONST.EV_DISABLED_USER_DEVICE, email, maindomain, extra_info, EV_CONST.WARN, function(err) {
                             if(err) logger.error("createEvent failed with err: " + err);
-                        });
+                        }, null, normalizeIp(clientIP));
                         callback(finish);
                         return;
                     }

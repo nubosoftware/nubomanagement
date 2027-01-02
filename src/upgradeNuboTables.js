@@ -27,6 +27,14 @@ let appCommands = {
         require('./scripts/installNuboApps.js').installNuboApps(dir,null,(err) => {
             cb(err);
         });
+    },
+    // Encrypt the TOTP secrets stored in plain text by earlier versions (needs 1.5.0.5.119). A secret this misses is
+    // still accepted and is encrypted at its next valid code (otpNubo.js).
+    "3.0.0.1.3": (cb) => {
+        require('./otpSecret.js').encryptStoredSecrets().then(count => {
+            console.log(`Encrypted ${count} TOTP secrets`);
+            cb();
+        }).catch(cb);
     }
 };
 
@@ -193,6 +201,7 @@ function upgradeTables(callback){
                         if (!!err) {
                             var msg = "App command version " + commandVersion + " failed running: " + err;
                             console.log(colors.red(msg));
+                            logger.error(msg);
                         }
                         db.Version.create({
                             version : commandVersion,

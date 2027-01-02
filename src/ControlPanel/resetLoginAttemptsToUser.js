@@ -6,6 +6,7 @@
 
 var Common = require('../common.js');
 const totpLock = require('../totpLock.js');
+const { getClientIp } = require('../clientIp.js');
 var logger = Common.getLogger(__filename);
 var sessionModule = require('../session.js');
 var Session = sessionModule.Session;
@@ -57,7 +58,7 @@ function resetLoginAttemptsToUser(req, res, next) {
             var domain = "nubosoftware.com";
         }
 
-        resetLoginAttemptsToUserInDB(res, email, domain, function(err) {
+        resetLoginAttemptsToUserInDB(getClientIp(req), email, domain, function(err) {
 
             if (err) {
                 res.send({
@@ -78,14 +79,14 @@ function resetLoginAttemptsToUser(req, res, next) {
 
 }
 
-function resetLoginAttemptsToUserInDB(res, email, domain, callback) {
+function resetLoginAttemptsToUserInDB(clientip, email, domain, callback) {
 
 	email = email.toLowerCase();
 
     totpLock.clearLock(email, domain).then(function() {
         // Log account unlock event with unlock method
         const unlockInfo = `Account unlocked by admin, unlock method: admin_reset`;
-        eventLog.createEvent(EV_CONST.EV_ACCOUNT_UNLOCKED, email, domain, unlockInfo, EV_CONST.INFO);
+        eventLog.createEvent(EV_CONST.EV_ACCOUNT_UNLOCKED, email, domain, unlockInfo, EV_CONST.INFO, null, null, clientip);
         
         callback(null);
     }).catch(function(err) {

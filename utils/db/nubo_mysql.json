@@ -968,4 +968,8 @@ PRIMARY KEY (maindomain)
 , "1.5.0.5.116": "ALTER TABLE users ADD COLUMN totpattempts int NOT NULL DEFAULT 0;"
 , "1.5.0.5.117": "ALTER TABLE users ADD COLUMN totplocked tinyint(1) NOT NULL DEFAULT 0;"
 , "1.5.0.5.118": "UPDATE users SET totplocked=1 WHERE totpattempts>=5;"
+, "1.5.0.5.119": "ALTER TABLE activations MODIFY COLUMN otp_token varchar(255) default '';"
+, "1.5.0.5.120": "ALTER TABLE events_logs ADD COLUMN clientip varchar(45);"
+, "1.5.0.5.121": "CREATE TABLE IF NOT EXISTS admin_access_config (id int NOT NULL, ipallowlist int NOT NULL DEFAULT 0, PRIMARY KEY (id));"
+, "1.5.0.5.122": "CREATE TABLE IF NOT EXISTS admin_ip_allowlist (ip varchar(45) NOT NULL, description varchar(255) DEFAULT '', createdby varchar(255), createdat datetime, PRIMARY KEY (ip)) ROW_FORMAT=DYNAMIC;"
 }

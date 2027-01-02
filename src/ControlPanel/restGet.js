@@ -75,6 +75,10 @@ var eventLog = require('../eventLog.js');
 var EV_CONST = eventLog.EV_CONST;
 
 const ADMIN_LOGIN_REDIS_KEY = 'adminLogin:';
+const { getClientIp } = require('../clientIp.js');
+const { logDisabledAdminLogin } = require('../adminAccess.js');
+const { checkAdminPassword } = require('../adminPasswordPolicy.js');
+const adminIpAllowlist = require('../adminIpAllowlist.js');
 
 
 async function logoutAdmin(req,res) {
@@ -83,7 +87,7 @@ async function logoutAdmin(req,res) {
         
         // Log admin logout event before deleting login
         const logoutInfo = `Admin logout, domain: ${currentLogin.getMainDomain()}`;
-        eventLog.createEvent(EV_CONST.EV_LOGOUT, currentLogin.getUserName(), currentLogin.getMainDomain(), logoutInfo, EV_CONST.INFO);
+        eventLog.createEvent(EV_CONST.EV_LOGOUT, currentLogin.getUserName(), currentLogin.getMainDomain(), logoutInfo, EV_CONST.INFO, null, null, getClientIp(req));
         
         await new Promise((resolve, reject) => {
             currentLogin.delete((err) => {
@@ -124,7 +128,7 @@ function reportAdminSessionTimeout(req, res) {
         if (email && domain) {
             // actor == subject == the admin whose session timed out
             eventLog.createEvent(EV_CONST.EV_SESSION_TIMEOUT, email, domain,
-                `Admin portal session timed out`, EV_CONST.INFO, null, email);
+                `Admin portal session timed out`, EV_CONST.INFO, null, email, getClientIp(req));
         } else {
             logger.info(`reportAdminSessionTimeout: missing email/domain (email=${email}, domain=${domain})`);
         }
@@ -338,6 +342,9 @@ async function loginWebAdminAsync(req, res, arg1) {
                 message = "Please activate admin login";
                 throw message;
             } catch (err) {
+                if (err === 'Invalid admin user') {
+                    await logDisabledAdminLogin(userName, req);
+                }
                 throw err;
             }
         }
@@ -360,6 +367,12 @@ async function loginWebAdminAsync(req, res, arg1) {
         if (!userResults || userResults.length === 0) {
             status = Common.STATUS_ERROR;
             message = "Cannot find user or user is inactive";
+            if (await logDisabledAdminLogin(userName, req)) {
+                // Said only here: this browser was approved through the admin's email. Elsewhere the answer stays
+                // general, or anyone could find out which admin accounts exist.
+                status = Common.STATUS_DISABLE_USER;
+                message = "Account is disabled";
+            }
             throw message;
         }
 
@@ -425,6 +438,16 @@ async function loginWebAdminAsync(req, res, arg1) {
                 throw message;
             }
 
+            // The console sends a hash and checks the rules itself; a plain password is checked here.
+            if (!passwordHash) {
+                const broken = checkAdminPassword(newPassword, userName, adminSecurityConfig);
+                if (broken) {
+                    status = Common.STATUS_PASSWORD_NOT_MATCH;
+                    message = broken;
+                    throw message;
+                }
+            }
+
             const newSalt = req.params.setSalt;
             const salt = newSalt || setPasscode.generateUserSalt(userName);
             const newPasswordHash =  passwordHash ? newPassword : setPasscode.hashPassword(newPassword, salt);
@@ -448,7 +471,7 @@ async function loginWebAdminAsync(req, res, arg1) {
             
             // Log admin password change event
             const adminPasswordChangeInfo = `Admin password changed after reset, domain: ${selectedDomain}, device: ${deviceName || 'Web Browser'}`;
-            eventLog.createEvent(EV_CONST.EV_ADMIN_PASSWORD_CHANGE, userName, selectedDomain, adminPasswordChangeInfo, EV_CONST.INFO);
+            eventLog.createEvent(EV_CONST.EV_ADMIN_PASSWORD_CHANGE, userName, selectedDomain, adminPasswordChangeInfo, EV_CONST.INFO, null, null, getClientIp(req));
             
             isValidPasscode = true;
 
@@ -494,7 +517,7 @@ async function loginWebAdminAsync(req, res, arg1) {
                     
                     // Log admin failed login attempt
                     const failedAdminLoginInfo = `Admin failed login attempt, domain: ${selectedDomain}, device: ${deviceName || 'Web Browser'}`;
-                    eventLog.createEvent(EV_CONST.EV_LOGIN_FAILED, userName, selectedDomain, failedAdminLoginInfo, EV_CONST.WARN);
+                    eventLog.createEvent(EV_CONST.EV_LOGIN_FAILED, userName, selectedDomain, failedAdminLoginInfo, EV_CONST.WARN, null, null, getClientIp(req));
                     
                     throw message;
                 }
@@ -670,7 +693,7 @@ async function loginWebAdminAsync(req, res, arg1) {
         // Log successful admin login event
         const loginInfo = entraLogin ? `Admin successful login (Microsoft), domain: ${selectedDomain}, device: ${deviceName || 'Web Browser'}` :
             `Admin successful login, domain: ${selectedDomain}, device: ${deviceName || 'Web Browser'}`;
-        eventLog.createEvent(EV_CONST.EV_LOGIN, userName, selectedDomain, loginInfo, EV_CONST.INFO);
+        eventLog.createEvent(EV_CONST.EV_LOGIN, userName, selectedDomain, loginInfo, EV_CONST.INFO, null, null, getClientIp(req));
         
         res.send({
             status: status,
@@ -698,7 +721,7 @@ async function loginWebAdminAsync(req, res, arg1) {
         logger.info(`loginWebAdminAsync error: ${err}`);
         if (entraLogin && entraEmail && status >= Common.STATUS_ENTRA_TOKEN_INVALID && status <= Common.STATUS_ENTRA_USER_NOT_FOUND) {
             eventLog.createEvent(EV_CONST.EV_LOGIN_FAILED, entraEmail, entraDomain || '',
-                `Admin Microsoft login rejected: ${ENTRA_ADMIN_MESSAGES[status]}, device: ${req.params.deviceName || 'Web Browser'}`, EV_CONST.WARN);
+                `Admin Microsoft login rejected: ${ENTRA_ADMIN_MESSAGES[status]}, device: ${req.params.deviceName || 'Web Browser'}`, EV_CONST.WARN, null, null, getClientIp(req));
         }
         res.send({
             status: status,
@@ -1286,7 +1309,36 @@ var adminLoginActivate = function(email,deviceid,deviceName,resetPassword,oldAct
 
 // }
 
-var apiAccess = function(req, res,next) {
+/** /api requests without an admin token (login, activation links, signed videos): only the IP allowlist applies. */
+async function allowedAdminAddress(req, res) {
+    let ok = false;
+    try {
+        ok = await adminIpAllowlist.isAllowed(req);
+    } catch (err) {
+        logger.error(`allowedAdminAddress: ${err}`);
+    }
+    if (!ok) {
+        adminIpAllowlist.logBlocked(req, typeof req.params.userName === 'string' ? req.params.userName : '');
+        res.writeHead(403, { "Content-Type": "text/plain" });
+        res.end(`${adminIpAllowlist.DENIED_MESSAGE}\n`);
+    }
+    return ok;
+}
+
+var apiAccess = function(req, res, next) {
+    const objectType = req.params.objectType;
+    if (objectType === 'auth' || objectType === 'recordingVideo') {
+        allowedAdminAddress(req, res).then(ok => {
+            if (ok) {
+                handleApi(req, res, next);
+            }
+        }).catch(next);
+        return;
+    }
+    handleApi(req, res, next);
+};
+
+var handleApi = function(req, res,next) {
     let objectType = req.params.objectType;
     let arg1 = req.params.arg1;
     let arg2 = req.params.arg2;
@@ -1618,6 +1670,9 @@ var apiAccess = function(req, res,next) {
             } else if (req.method == "DELETE") {
                 requestType = "deleteBlockedDevicesRule";
             }
+        } else if (arg1 == "adminIpAllowlist") {
+            adminIpAllowlist.api(req, res);
+            return;
         } else if (arg1 == "adminAuthentication") {
             if (req.method == "POST") {
                 securityPasscodeModule.setAdminAuthentication(req,res);

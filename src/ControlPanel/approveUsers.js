@@ -3,6 +3,7 @@
 var async = require('async');
 var Common = require('../common.js');
 const totpLock = require('../totpLock.js');
+const { getClientIp } = require('../clientIp.js');
 var ActivationLink = require('../activationLink.js');
 var logger = Common.getLogger(__filename);
 var eventLog = require('./../eventLog.js');
@@ -33,7 +34,7 @@ function ActivateLinkByEmailToken(results, callback) {
     });
 }
 
-function ActivateByEmailAndDeviceId(email, deviceid, domain, admin, pendingStatus, callback) {
+function ActivateByEmailAndDeviceId(email, deviceid, domain, admin, clientip, pendingStatus, callback) {
     async.waterfall([
     function(callback) {
         Common.db.Activation.findAll({
@@ -64,9 +65,7 @@ function ActivateByEmailAndDeviceId(email, deviceid, domain, admin, pendingStatu
     },
     function(results, callback) {
         // log the event in event log
-        eventLog.createEvent(eventLog.EV_CONST.EV_APPROVE_PENDING_ACTIVATION, admin, domain, "Approved pending activation by admin for user " + email + "and device " + deviceid, eventLog.EV_CONST.INFO, function(err) {
-            logger.error(err);
-        });
+        eventLog.createEvent(eventLog.EV_CONST.EV_APPROVE_PENDING_ACTIVATION, admin, domain, "Approved pending activation by admin for user " + email + "and device " + deviceid, eventLog.EV_CONST.INFO, null, admin, clientip).catch(() => {});
 
         ActivateLinkByEmailToken(results, function(err) {
             callback(err);
@@ -77,7 +76,7 @@ function ActivateByEmailAndDeviceId(email, deviceid, domain, admin, pendingStatu
     });
 }
 
-function RemoveByEmailAndDeviceId(email, deviceid, domain, admin, pendingStatus, callback) {
+function RemoveByEmailAndDeviceId(email, deviceid, domain, admin, clientip, pendingStatus, callback) {
 
    Common.db.Activation.update({
         status : 2
@@ -89,9 +88,7 @@ function RemoveByEmailAndDeviceId(email, deviceid, domain, admin, pendingStatus,
             maindomain : domain
         }
     }).then(function() {
-        eventLog.createEvent(eventLog.EV_CONST.EV_REMOVE_PENDING_ACTIVATION, admin, domain, "Update pending activation by admin for user " + email + "and device " + deviceid, eventLog.EV_CONST.INFO, function(err) {
-            logger.error(err);
-        });
+        eventLog.createEvent(eventLog.EV_CONST.EV_REMOVE_PENDING_ACTIVATION, admin, domain, "Update pending activation by admin for user " + email + "and device " + deviceid, eventLog.EV_CONST.INFO, null, admin, clientip).catch(() => {});
         logger.log('info',`Activation denied. user: ${email}, device: ${deviceid}`,{
             mtype: "important",
             user: email,
@@ -108,7 +105,7 @@ function RemoveByEmailAndDeviceId(email, deviceid, domain, admin, pendingStatus,
     });
 }
 
-function removeAll(domain, admin, callback) {
+function removeAll(domain, admin, clientip, callback) {
     Common.db.Activation.update({
         status : 2
     }, {
@@ -118,9 +115,7 @@ function removeAll(domain, admin, callback) {
         }
     }).then(function() {
         // log the event
-        eventLog.createEvent(eventLog.EV_CONST.EV_REMOVE_ALL_PENDING_ACTIVATION, admin, domain, "Update ALL pending activation by admin", eventLog.EV_CONST.INFO, function(err) {
-            logger.error(err);
-        });
+        eventLog.createEvent(eventLog.EV_CONST.EV_REMOVE_ALL_PENDING_ACTIVATION, admin, domain, "Update ALL pending activation by admin", eventLog.EV_CONST.INFO, null, admin, clientip).catch(() => {});
 
         callback(null);
         return;
@@ -132,7 +127,7 @@ function removeAll(domain, admin, callback) {
     });
 }
 
-function activateAll(domain, admin, callback) {
+function activateAll(domain, admin, clientip, callback) {
 
     Common.db.Activation.findAll({
         attributes : ['emailtoken'],
@@ -156,9 +151,7 @@ function activateAll(domain, admin, callback) {
         }
 
         // log the event in event log
-        eventLog.createEvent(eventLog.EV_CONST.EV_APPROVE_ALL_PENDING_ACTIVATION, admin, domain, "Approved ALL pending activation by admin", eventLog.EV_CONST.INFO, function(err) {
-            logger.error(err);
-        });
+        eventLog.createEvent(eventLog.EV_CONST.EV_APPROVE_ALL_PENDING_ACTIVATION, admin, domain, "Approved ALL pending activation by admin", eventLog.EV_CONST.INFO, null, admin, clientip).catch(() => {});
 
         ActivateLinkByEmailToken(results, function(err) {
             callback(err);
@@ -364,12 +357,12 @@ function ApproveUsers(req, res, domain, admin) {
             });
         } else {
             if (approve == 'Y' && all === 'Y') {
-                activateAll(domain, admin, function(err) {
+                activateAll(domain, admin, getClientIp(req), function(err) {
                     callback(err);
                 });
 
             } else if (approve == 'N' && all === 'Y') {
-                removeAll(domain, admin, function(err) {
+                removeAll(domain, admin, getClientIp(req), function(err) {
                     callback(err);
                 });
             } else {
@@ -397,11 +390,11 @@ function ApproveUsers(req, res, domain, admin) {
                 }
 
                 if (approve == 'Y' && all == 'N') {
-                    ActivateByEmailAndDeviceId(email, deviceId, domain, admin, pendingStatus, function(err) {
+                    ActivateByEmailAndDeviceId(email, deviceId, domain, admin, getClientIp(req), pendingStatus, function(err) {
                         callback(err);
                     });
                 } else if (approve == 'N' && all == 'N') {
-                    RemoveByEmailAndDeviceId(email, deviceId, domain, admin, pendingStatus, function(err) {
+                    RemoveByEmailAndDeviceId(email, deviceId, domain, admin, getClientIp(req), pendingStatus, function(err) {
                         callback(err);
                     });
                 } else {

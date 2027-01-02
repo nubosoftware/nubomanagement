@@ -248,7 +248,7 @@ var EV_CONST = {
  * @param actor        Email of the admin/user who performed the action (string, optional).
  *                     Kept separate from `email` so multiple admins can be distinguished.
  */
-function createEvent(event_type, email, maindomain, extra_info, level, callback, actor) {
+function createEvent(event_type, email, maindomain, extra_info, level, callback, actor, clientip) {
     var time = new Date();
 
     // If callback is provided, use it (for backward compatibility)
@@ -260,7 +260,8 @@ function createEvent(event_type, email, maindomain, extra_info, level, callback,
             extrainfo: extra_info,
             time: time,
             level: level,
-            actor: actor
+            actor: actor,
+            clientip: clientip || null
         }).then(function(results) {
             callback(null);
         }).catch(function(err) {
@@ -277,7 +278,8 @@ function createEvent(event_type, email, maindomain, extra_info, level, callback,
         extrainfo: extra_info,
         time: time,
         level: level,
-        actor: actor
+        actor: actor,
+        clientip: clientip || null
     }).catch(function(err) {
         logger.error('reportEvent Error: Cannot Insert to table.\n' + 'event_type=' + event_type + ' email=' + email + ' maindomain=' + maindomain + '\n extra_info=' + extra_info + ' time=' + time + 'level=' + level + ' actor=' + actor + '\nERROR: ' + err);
         throw err;
@@ -299,6 +301,8 @@ function createEvent(event_type, email, maindomain, extra_info, level, callback,
  */
 function logAdminEvent(adminLogin, event_type, subject, maindomain, extra_info, level) {
     var actor = null;
+    // set on the request's Login by authFilters.js
+    var clientip = (adminLogin && adminLogin.clientIP) || null;
     try {
         if (adminLogin && typeof adminLogin.getEmail === 'function') {
             actor = adminLogin.getEmail();
@@ -325,7 +329,7 @@ function logAdminEvent(adminLogin, event_type, subject, maindomain, extra_info, 
         extra_info = extra_info.substring(0, 760);
     }
 
-    return createEvent(event_type, subject || actor, domain, extra_info, level || EV_CONST.INFO, null, actor)
+    return createEvent(event_type, subject || actor, domain, extra_info, level || EV_CONST.INFO, null, actor, clientip)
         .catch(function(err) {
             logger.error('logAdminEvent error (event_type=' + event_type + ', actor=' + actor + '): ' + err);
         });
@@ -431,7 +435,7 @@ async function getEventsImp(domain, params) {
         const sortDirection = params.sortDirection || "DESC";
         
         // Validate sort field
-        const validSortFields = ["ID", "eventtype", "email", "actor", "time", "level"];
+        const validSortFields = ["ID", "eventtype", "email", "actor", "time", "level", "clientip"];
         if (validSortFields.includes(sortField)) {
             orderBy = [[sortField, sortDirection.toUpperCase()]];
         }
@@ -461,6 +465,7 @@ async function getEventsImp(domain, params) {
             categoryStr: EV_CONST.EV_CATEGORY_NAMES[category],
             email: item.email,
             actor: item.actor,
+            clientip: item.clientip,
             extrainfo: item.extrainfo,
             time: item.time,
             level: item.level
