@@ -35,9 +35,8 @@ function setup(t, totpMaxFailures) {
         otpMaxTries: 2,
         totpMaxFailures,
         otpLockDevice: false,
-        encKey: 'k',
-        enc: text => 'enc:' + Buffer.from(text).toString('hex') + ':iv',
-        dec: text => Buffer.from(text.split(':')[1], 'hex').toString(),
+        encSecret: text => 'enc:' + Buffer.from(text).toString('hex') + ':iv',
+        decSecret: text => Buffer.from(text.split(':')[1], 'hex').toString(),
         getLogger: () => logger,
         isEnterpriseEdition: () => false,
         sequelize: {

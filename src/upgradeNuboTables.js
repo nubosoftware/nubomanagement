@@ -30,7 +30,8 @@ let appCommands = {
     },
     // Encrypt the TOTP secrets stored in plain text by earlier versions (needs 1.5.0.5.119). A secret this misses is
     // still accepted and is encrypted at its next valid code (otpNubo.js).
-    "3.0.0.1.3": (cb) => {
+    // replaces step 3.0.0.1.3 of 3.2-171
+    "3.0.0.1.4": (cb) => {
         require('./otpSecret.js').encryptStoredSecrets().then(count => {
             console.log(`Encrypted ${count} TOTP secrets`);
             cb();

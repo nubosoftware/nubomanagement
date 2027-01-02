@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * TOTP secrets in activations.otp_token are encrypted with Common.enc ("enc:..."). '' = no authenticator registered yet.
+ * TOTP secrets in activations.otp_token are encrypted with Common.encSecret ("enc:..."). '' = no authenticator registered yet.
  * Rows of earlier versions hold the plain secret until the upgrade (or the next valid code) encrypts them.
  */
 const Common = require('./common.js');
@@ -12,21 +12,18 @@ const isEncrypted = stored => String(stored || '').startsWith(PREFIX);
 
 /** @returns {string} value for activations.otp_token */
 function encryptSecret(secret) {
-    if (!Common.encKey) {
-        throw new Error('No encryption key');
-    }
-    return Common.enc(secret);
+    return Common.encSecret(secret);
 }
 
 /** @returns {string} the plain secret of a stored value (encrypted or an old plain one) */
 function decryptSecret(stored) {
-    return isEncrypted(stored) ? Common.dec(stored) : stored;
+    return isEncrypted(stored) ? Common.decSecret(stored) : stored;
 }
 
 /** The upgrade starts while common.js is still loading its key and its connection (the upgrade's own has no models). */
 async function waitForCommon(timeoutMs) {
     const end = Date.now() + timeoutMs;
-    while (!(Common.encKey && Common.db && Common.db.Activation)) {
+    while (!(Common.installationKey && Common.db && Common.db.Activation)) {
         if (Date.now() > end) {
             throw new Error('Management did not load: TOTP secrets were not encrypted');
         }

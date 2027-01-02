@@ -559,6 +559,11 @@ function load_settings(sysConf,callback) {
                 callback(null);
             })
         },
+        function(callback) {
+            // used by encSecret / decSecret
+            Common.installationKey = Common.encKey;
+            callback(null);
+        },
         // decrypt fields
         function(callback) {
             try {
@@ -1002,13 +1007,29 @@ Common.encOld = function(plainText) {
     return encrypted;
 };
 
-Common.enc = function(plainText) {
+function encryptWith(encKey, plainText) {
     if (!plainText || plainText.length <= 2)
         return plainText;
     var iv =  crypto.randomBytes(16);
-    var cipher = crypto.createCipheriv(Common.encAlgorithm, padKey(Common.encKey), iv);
+    var cipher = crypto.createCipheriv(Common.encAlgorithm, padKey(encKey), iv);
     var encrypted = "enc:" + cipher.update(plainText, 'utf8', 'hex') + cipher.final('hex') + ":" + iv.toString('hex');
     return encrypted;
+}
+
+Common.enc = function(plainText) {
+    return encryptWith(Common.encKey, plainText);
+};
+
+/** Encrypt with the installation's key. Read it back with Common.decSecret. */
+Common.encSecret = function(plainText) {
+    if (!Common.installationKey) {
+        throw new Error("No encryption key");
+    }
+    return encryptWith(Common.installationKey, plainText);
+};
+
+Common.decSecret = function(encText) {
+    return decryptWith(Common.installationKey, encText);
 };
 
 Common.encClientProperties = function(plainText) {
@@ -1023,6 +1044,10 @@ Common.encClientProperties = function(plainText) {
 };
 
 Common.dec = function(encText) {
+    return decryptWith(Common.encKey, encText);
+};
+
+function decryptWith(encKey, encText) {
     if (!encText || encText.length <= 4)
         return encText;
     if (encText.indexOf("enc:") != 0)
@@ -1031,12 +1056,12 @@ Common.dec = function(encText) {
     var decipher;
     if (arr.length == 2) {
         // old algorithm without IV
-        var { key } = evpBytesToKey(Common.encKey, 16, 0);
+        var { key } = evpBytesToKey(encKey, 16, 0);
         decipher = crypto.createDecipheriv(Common.encAlgorithmOld, key, null);
         logger.info("decrypt with old algorith!");
     } else if (arr.length == 3) {
         // new algorith with IV
-        decipher = crypto.createDecipheriv(Common.encAlgorithm, padKey(Common.encKey),Buffer.from(arr[2], "hex"));
+        decipher = crypto.createDecipheriv(Common.encAlgorithm, padKey(encKey),Buffer.from(arr[2], "hex"));
     } else {
         logger.error("Invalid format for encrypted text");
         return "dec_crashed";
@@ -1051,7 +1076,7 @@ Common.dec = function(encText) {
     }
 
     return decrypted;
-};
+}
 
 Common.initPromise = new Promise((resolve,reject) => {
     initCB = {

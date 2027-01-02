@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 
 function setup(t, rows) {
-    const common = { enc: text => `enc:${text}:iv`, dec: text => text.split(':')[1] };
+    const common = { encSecret: text => { if (!common.installationKey) throw new Error('No encryption key'); return `enc:${text}:iv`; }, decSecret: text => text.split(':')[1] };
     t.mock.module('../src/common.js', { defaultExport: common });
     delete require.cache[require.resolve('../src/otpSecret.js')];
     const db = {
@@ -26,7 +26,7 @@ test('the upgrade encrypts plain secrets once, and waits until management has lo
     const { common, db, otpSecret } = setup(t, rows);
     const run = otpSecret.encryptStoredSecrets(5000);
     common.db = {};                     // the connection exists before its models do
-    setTimeout(() => { common.encKey = 'k'; common.db = db; }, 150);
+    setTimeout(() => { common.installationKey = 'k'; common.db = db; }, 150);
     assert.equal(await run, 1);
     assert.deepEqual(rows.map(r => r.otp_token), ['enc:PLAIN:iv', '', null, 'enc:DONE:iv']);
     assert.equal(otpSecret.decryptSecret(rows[0].otp_token), 'PLAIN');
